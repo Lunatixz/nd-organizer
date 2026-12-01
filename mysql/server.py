@@ -257,10 +257,12 @@ def handle(db, op, body):
             if op == "get_many":
                 keys = body.get("keys") or []
                 values = {}
-                for key in keys:
+                for i in range(0, len(keys), 500):
+                    chunk = keys[i:i + 500]
+                    placeholders = ",".join(["%s"] * len(chunk))
                     cur.execute(
-                        "SELECT `key`, value FROM kvstore WHERE `key`=%s AND " + NOT_EXPIRED,
-                        (key,),
+                        f"SELECT `key`, value FROM kvstore WHERE `key` IN ({placeholders}) AND " + NOT_EXPIRED,
+                        tuple(chunk),
                     )
                     for r in cur.fetchall():
                         values[r[0]] = base64.b64encode(r[1]).decode()

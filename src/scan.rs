@@ -989,6 +989,35 @@ pub fn verify_step(
                 let total = status.get("total").and_then(|t| t.as_u64()).unwrap_or(0) as usize;
 
                 if processing {
+                    let poll_key = format!("scan.verify_poll.{library_id}");
+                    let now = crate::state::now_ts();
+                    let prev = crate::store::kv()
+                        .get(&poll_key)
+                        .ok()
+                        .flatten()
+                        .and_then(|v| String::from_utf8(v).ok())
+                        .and_then(|s| {
+                            let mut parts = s.split(':');
+                            let d: usize = parts.next()?.parse().ok()?;
+                            let t: i64 = parts.next()?.parse().ok()?;
+                            Some((d, t))
+                        });
+                    let stalled = match prev {
+                        Some((prev_done, since)) if prev_done == done => now - since > 300,
+                        _ => {
+                            let _ = crate::store::kv().set(&poll_key, format!("{done}:{now}").into_bytes());
+                            false
+                        }
+                    };
+                    if stalled {
+                        crate::wasm::log_warn(&format!(
+                            "verify_step: job {existing_id} stalled at {done}/{total} for >300s, resetting"
+                        ));
+                        let _ = crate::store::kv().delete(&poll_key);
+                        let _ = crate::store::kv().delete(&job_id_key);
+                        crate::wasm::enqueue_verify_task(library_id)?;
+                        return Ok((ScanOutcome::More, done, "stalled-reset"));
+                    }
                     crate::wasm::log_info(&format!(
                         "verify_step: job {} still processing ({}/{} done)",
                         existing_id, done, total
@@ -999,6 +1028,7 @@ pub fn verify_step(
                     ));
                     return Ok((ScanOutcome::More, done, "polling"));
                 }
+                let _ = crate::store::kv().delete(&format!("scan.verify_poll.{library_id}"));
 
                 // Job completed — load unverified list and process results
                 let unverified = load_unverified(cfg, library_id, &indexed_key, &unverified_key);

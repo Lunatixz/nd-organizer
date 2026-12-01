@@ -299,21 +299,25 @@ impl Kv {
             Kv::Mysql { .. } => {
                 // ponytail: no host fallback (see get) — fail during cooldown,
                 // the task retries; a stale host read corrupts group state.
-                let r = match self.mysql_op("get_many", json!({ "keys": keys.clone() })) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        if e != SIDE_COOLDOWN {
-                            crate::wasm::log_warn(&format!("mysql get_many failed ({e})"));
-                        }
-                        return Err(e);
-                    }
-                };
+                // Chunk large key lists (e.g. 36k stats keys) so no single
+                // HTTP call exceeds request/timeout limits.
                 let mut out = HashMap::new();
-                if let Some(map) = r.get("values").and_then(|m| m.as_object()) {
-                    for (k, v) in map {
-                        if let Some(b64) = v.as_str() {
-                            if let Ok(bytes) = BASE64.decode(b64) {
-                                out.insert(k.clone(), bytes);
+                for chunk in keys.chunks(2000) {
+                    let r = match self.mysql_op("get_many", json!({ "keys": chunk })) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            if e != SIDE_COOLDOWN {
+                                crate::wasm::log_warn(&format!("mysql get_many failed ({e})"));
+                            }
+                            return Err(e);
+                        }
+                    };
+                    if let Some(map) = r.get("values").and_then(|m| m.as_object()) {
+                        for (k, v) in map {
+                            if let Some(b64) = v.as_str() {
+                                if let Ok(bytes) = BASE64.decode(b64) {
+                                    out.insert(k.clone(), bytes);
+                                }
                             }
                         }
                     }
