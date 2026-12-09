@@ -3803,7 +3803,7 @@ pub fn plan_enrich_step(
 }
 
 /// Background metadata refresh: enrich files in all libraries without organizing.
-/// When the organize pipeline is idle, this updates tags, NFOs, ratings, artwork,
+/// When the organize pipeline is idle, this updates tags, NFOs, artwork,
 /// lyrics, genre, and other metadata for files across all Navidrome libraries.
 /// No file moves or renaming — just gather and save.
 pub fn meta_refresh_step(cfg: &Config, library_id: i32) -> Result<String, String> {

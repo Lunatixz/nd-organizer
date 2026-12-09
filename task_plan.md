@@ -63,13 +63,14 @@ Make three realities hold in the live nd-organizer deployment, and keep user-fac
 - [x] Deployed: proxy pushed (health via /status — no /health endpoint on proxy), plugin `b66cb8ed…` re-enabled
 - [ ] Watcher `watch_hc.ps1`: proxy hcFilter=True (live config pickup) + hcTitles>0 (classification flowing)
 
-### Phase 5b — Lidarr request cycle (user-confirmed 2026-12-09)
-The full loop must close: **incomplete album (meeting user settings) → add to Lidarr → Lidarr downloads → lands in `/unsorted` → nd-organizer processes it into `/music`.**
-- **Lidarr-side path config is DONE by the user** (downloads save to unsorted — do NOT touch Lidarr paths/rootfolders).
-- [x] Audit existing lidarr.rs: find_album/lookup, incomplete_monitored (threshold: missing>half && local>=half), artist_tracked (10min cache), force_search (AlbumSearch command), refresh_artist. **No AddAlbum function exists — that's the gap.**
-- [ ] Plugin-side: detect incomplete album meeting settings during processing → `POST /api/v1/album` (addOptions monitor+searchForMissingAlbum) when album not yet in Lidarr (artist must exist there; gated by lidarrMode + new/existing setting)
-- [ ] Verify the download→unsorted→process loop end-to-end with user's Lidarr config
-- [ ] Docs: explain the cycle + Lidarr settings
+### Phase 5b — Lidarr request cycle — **deployed** ✅ (commit b5a4f58)
+- [x] Audit: no AddAlbum needed as such — Lidarr's model = album records exist per tracked artist with `monitored` flags; the gap was **unmonitored-but-known incomplete albums** (17 unmonitored matches in a single Rita Ora lookup)
+- [x] `should_monitor_incomplete` pure decision fn + test matrix (120 tests): artist monitored, album not, Lidarr count > local → one-time activation; monitored path takes over after
+- [x] `unmonitored_incomplete` (reuses cached find_album) + `monitor_and_search`: GET→PUT **full** album resource (never partial — no clobber risk), cascades releases, flips unmonitored tracks (proven partial track-PUT pattern from rating sync), then AlbumSearch
+- [x] plan_move else-branch behind existing `lidarrForceSearchIncomplete` toggle, **Apply-mode only** (dry-run never mutates Lidarr), throttle 5s + budget gates
+- [x] Live-probed Lidarr v4.0.0.5260 (swagger serves a stub — designed from lookup resource shapes + existing parsers); Lidarr was mid-boot during first probe (watchtower recreated container09:13) — recovered on its own
+- [x] Deployed `d1becd04…` re-enabled
+- [ ] End-to-end observation: `Lidarr: … monitoring + AlbumSearch` log line → download → /unsorted → processed
 
 ### Phase 6 — Docs & markdowns
 - [ ] README feature list: async job API, ND_HOLIDAY/ND_CLASSICAL, new checkbox

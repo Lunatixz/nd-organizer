@@ -185,7 +185,8 @@ pub struct Config {
     /// Master switch for observing per-listen percentages and deriving a
     /// 0-5 star rating. The rating is kept in the plugin KVStore (MySQL-capable
     /// via persistenceBackend) and published to Navidrome's native rating
-    /// (setRating) - never written to the audio file.
+    /// (setRating); the FMPS/RATING file tag is written only when
+    /// writePlaycount is on.
     pub star_tally_enabled: bool,
     /// Listen ended at/above this % of the track counts as a half star (0.5).
     pub star_half_play_percent: i32,
@@ -202,8 +203,8 @@ pub struct Config {
     /// Requires lidarrUrl + lidarrApiKey. Only works for tracked artists.
     pub rating_sync_write_to_lidarr: bool,
     /// Pull star ratings from Navidrome (setRating) into the plugin DB on
-    /// startup. Useful when ratings were set manually in Navidrome's UI or
-    /// another Subsonic client.
+    /// every stats pass. Useful when ratings were set manually in Navidrome's
+    /// UI or another Subsonic client.
     pub rating_sync_pull_from_navidrome: bool,
     /// Scrobble full listens (>= starFullPlayPercent) to Last.fm so its
     /// playcount grows too. Keep OFF if Navidrome already scrobbles to
@@ -429,7 +430,7 @@ pub struct Config {
     pub listenbrainz_user: String,
 
     // Community ratings (opt-in)
-    /// When enabled, community ratings from Discogs and MusicBrainz are used
+    /// When enabled, community ratings from Discogs are used
     /// to seed initial star ratings. When disabled (default), only personal
     /// ratings from Lidarr and the plugin's own play/skip behavior are used.
     pub use_community_ratings: bool,

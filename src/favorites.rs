@@ -544,14 +544,16 @@ pub mod host_favorites {
 
     /// Submit a track rating to ListenBrainz. The recording_mbid is required.
     /// Rating scale: 0-100 (ListenBrainz uses 0-100, we convert from 0-5).
+    /// Returns whether the push actually landed (callers use it to remember
+    /// the value and stop re-pushing the same rating every pass).
     pub(crate) fn listenbrainz_rate_track(
         cfg: &Config,
         recording_mbid: &str,
         rating: f64,
-    ) {
+    ) -> bool {
         let token = cfg.musicbrainz_token.trim();
         if token.is_empty() || recording_mbid.is_empty() {
-            return;
+            return false;
         }
         // Convert 0-5 star rating to 0-100 ListenBrainz scale
         let lb_rating = (rating / 5.0 * 100.0).round() as i32;
@@ -562,7 +564,7 @@ pub mod host_favorites {
                 "recording_mbid": recording_mbid,
             }
         });
-        listenbrainz_post(cfg, "https://api.listenbrainz.org/1/rating", body);
+        listenbrainz_post(cfg, "https://api.listenbrainz.org/1/rating", body)
     }
 
     /// Submit an album (release group) rating to ListenBrainz.
@@ -570,10 +572,10 @@ pub mod host_favorites {
         cfg: &Config,
         release_group_mbid: &str,
         rating: f64,
-    ) {
+    ) -> bool {
         let token = cfg.musicbrainz_token.trim();
         if token.is_empty() || release_group_mbid.is_empty() {
-            return;
+            return false;
         }
         let lb_rating = (rating / 5.0 * 100.0).round() as i32;
         let body = serde_json::json!({
@@ -583,7 +585,7 @@ pub mod host_favorites {
                 "release_group_mbid": release_group_mbid,
             }
         });
-        listenbrainz_post(cfg, "https://api.listenbrainz.org/1/rating", body);
+        listenbrainz_post(cfg, "https://api.listenbrainz.org/1/rating", body)
     }
 
     /// Submit an artist rating to ListenBrainz.
@@ -591,10 +593,10 @@ pub mod host_favorites {
         cfg: &Config,
         artist_mbid: &str,
         rating: f64,
-    ) {
+    ) -> bool {
         let token = cfg.musicbrainz_token.trim();
         if token.is_empty() || artist_mbid.is_empty() {
-            return;
+            return false;
         }
         let lb_rating = (rating / 5.0 * 100.0).round() as i32;
         let body = serde_json::json!({
@@ -604,13 +606,13 @@ pub mod host_favorites {
                 "artist_mbid": artist_mbid,
             }
         });
-        listenbrainz_post(cfg, "https://api.listenbrainz.org/1/rating", body);
+        listenbrainz_post(cfg, "https://api.listenbrainz.org/1/rating", body)
     }
 
-    fn listenbrainz_post(cfg: &Config, url: &str, body: serde_json::Value) {
+    fn listenbrainz_post(cfg: &Config, url: &str, body: serde_json::Value) -> bool {
         let token = cfg.musicbrainz_token.trim();
         if token.is_empty() {
-            return;
+            return false;
         }
         if !crate::net::circuit_probe(
             "listenbrainz",
@@ -618,7 +620,7 @@ pub mod host_favorites {
             &HashMap::new(),
             10_000,
         ) {
-            return;
+            return false;
         }
         let req = host::http::HTTPRequest {
             method: "POST".into(),
@@ -634,10 +636,15 @@ pub mod host_favorites {
         match host::http::send(req) {
             Ok(Some(resp)) if resp.status_code == 200 => {
                 crate::wasm::log_info(&format!("ListenBrainz rating OK: {url}"));
+                true
             }
-            Ok(Some(_resp)) => crate::net::circuit_mark_failed("listenbrainz"),
+            Ok(Some(_resp)) => {
+                crate::net::circuit_mark_failed("listenbrainz");
+                false
+            }
             _ => {
                 crate::net::circuit_mark_failed("listenbrainz");
+                false
             }
         }
     }

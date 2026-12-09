@@ -4259,6 +4259,9 @@ def _do_starred_pull():
                         "artist": song.get("artist", ""),
                         "path": path,
                         "mbid": song.get("mbid", ""),
+                        # Numeric Navidrome rating (0-5) — the plugin seeds
+                        # from it instead of the fixed loved-floor when set.
+                        "rating": song_data.get("rating", 0),
                     })
             except Exception:
                 continue

@@ -215,6 +215,16 @@ pub fn seed_from_rating(mut t: StarTally, rating: f64) -> StarTally {
     t
 }
 
+/// Mean of the concrete external ratings collected for one track (spec:
+/// multiple sources rating the same track -> average score). None when no
+/// source rated it — the caller falls back to the playcount/loved seed.
+pub fn avg_rating(ratings: &[f64]) -> Option<f64> {
+    if ratings.is_empty() {
+        return None;
+    }
+    Some((ratings.iter().sum::<f64>() / ratings.len() as f64).clamp(0.0, 5.0))
+}
+
 /// 0-5.0 rating, half-star granularity, capped at 5.0.
 pub fn star_rating(t: &StarTally) -> f64 {
     let c = star_credit(t).clamp(0.0, 5.0);
@@ -455,9 +465,11 @@ pub mod host_stats {
             t.id = if t.id.is_empty() { prev.id.clone() } else { t.id.clone() };
             let mut baseline = prev.play_count.max(0);
             let mut loved = false;
-            // External rating sources: Last.fm (playcount + loved), Lidarr
-            // (track/album rating). The highest concrete rating wins the seed.
-            let mut ext_rating: Option<f64> = None;
+            // External ratings collected for the AVERAGE seed (spec: when
+            // multiple sources rate the same track, average them; no source
+            // -> playcount/loved seed below). Lidarr track, Lidarr album and
+            // Discogs community all count as sources.
+            let mut ext_ratings: Vec<f64> = Vec::new();
             if !prev.artist.is_empty() && !prev.title.is_empty() {
                 if cfg.lastfm_import_playcount {
                     baseline = baseline.max(crate::favorites::host_favorites::playcount(
@@ -497,31 +509,30 @@ pub mod host_stats {
                     }
                 }
                 if !cfg.lidarr_url.trim().is_empty() {
-                    // Prefer the track rating, fall back to the album rating.
-                    ext_rating = crate::lidarr::host_lidarr::track_rating(
+                    if let Some(r) = crate::lidarr::host_lidarr::track_rating(
                         cfg,
                         &prev.album,
                         &prev.artist,
                         &prev.title,
-                    )
-                    .or_else(|| {
-                        crate::lidarr::host_lidarr::album_rating(
-                            cfg,
-                            &prev.album,
-                            &prev.artist,
-                        )
-                    });
+                    ) {
+                        ext_ratings.push(r);
+                    }
+                    if let Some(r) =
+                        crate::lidarr::host_lidarr::album_rating(cfg, &prev.album, &prev.artist)
+                    {
+                        ext_ratings.push(r);
+                    }
                 }
-                // Community ratings from Discogs (when enabled and no higher
-                // priority rating found yet).
-                if ext_rating.is_none() && cfg.use_community_ratings && !cfg.discogs_token.is_empty() {
+                // Community ratings from Discogs (when enabled) join the
+                // average instead of only filling a gap.
+                if cfg.use_community_ratings && !cfg.discogs_token.is_empty() {
                     if let Some(release) = crate::discogs::host_discogs::search_release(
                         cfg,
                         &prev.artist,
                         &prev.album,
                     ) {
                         if let Some(rating) = release.community_rating {
-                            ext_rating = Some(rating);
+                            ext_ratings.push(rating);
                         }
                     }
                 }
@@ -529,9 +540,9 @@ pub mod host_stats {
             if baseline > t.full {
                 t.full = baseline;
             }
-            // Seed from the strongest signal: an explicit Lidarr rating wins;
-            // otherwise use the playcount/loved mapping.
-            t = match ext_rating {
+            // Average of every concrete source rating wins; otherwise the
+            // playcount/loved mapping.
+            t = match avg_rating(&ext_ratings) {
                 Some(r) => seed_from_rating(t, r),
                 None => seed_initial_rating(t, baseline, loved),
             };
@@ -543,10 +554,14 @@ pub mod host_stats {
             cfg.star_ignore_percent,
         );
         // Scrobble to Last.fm/Libre.fm based on scrobbleProvider dropdown
-        // or individual toggle overrides.
+        // or individual toggle overrides. Exactly ONE target per listen: the
+        // old `provider == "lastfm" || lastfm_scrobble` also fired the lastfm
+        // branch while provider=="librefm", double-posting every full listen
+        // to Libre.fm.
         if band == StarBand::Full {
-            let use_lastfm = cfg.scrobble_provider == "lastfm" || cfg.lastfm_scrobble;
             let use_librefm = cfg.scrobble_provider == "librefm";
+            let use_lastfm = !use_librefm
+                && (cfg.scrobble_provider == "lastfm" || cfg.lastfm_scrobble);
             if use_lastfm {
                 crate::favorites::host_favorites::scrobble(
                     cfg,
@@ -636,6 +651,23 @@ pub mod host_stats {
     /// Publish computed star ratings to Navidrome's native rating (setRating).
     /// Apply mode only; only tracks with >= starMinSamples listens; only when
     /// the published value would change (cached per file, capped per pass).
+    /// Differ-check for push targets we can't reliably read back (or that
+    /// carry no dates — the spec's "most recent rating date wins" has no
+    /// date to read): remember what WE pushed per key and skip while it
+    /// still matches. The value is stored only after a successful push, so
+    /// failures retry next pass.
+    fn rating_already_pushed(key: &str, value: f64) -> bool {
+        crate::store::kv()
+            .get(key)
+            .ok()
+            .flatten()
+            .is_some_and(|prev| String::from_utf8_lossy(&prev) == value.to_string())
+    }
+
+    fn rating_mark_pushed(key: &str, value: f64) {
+        let _ = crate::store::kv().set(key, value.to_string().into_bytes());
+    }
+
     pub fn publish_star_ratings(cfg: &Config) -> Result<usize, String> {
         use crate::config::Mode;
         if !cfg.star_tally_enabled || cfg.mode != Mode::Apply {
@@ -663,27 +695,34 @@ pub mod host_stats {
                     continue;
                 }
                 let stars = star_rating(&t);
-                let int_rating = stars.round() as u8;
                 let pub_key = format!("star.pub.{:016x}", crate::state::fnv1a64(&t.path));
-                if let Ok(Some(prev)) = crate::store::kv().get(&pub_key) {
-                    if String::from_utf8_lossy(&prev) == int_rating.to_string() {
-                        continue;
+                // Spec: "if no rating exists we skip" — a net-zero tally
+                // (enough samples, all penalty) publishes NOTHING instead of
+                // writing 0★, which Navidrome renders as unrated anyway. The
+                // loved/unstar step below still runs.
+                if stars > 0.0 {
+                    let int_rating = stars.round() as u8;
+                    if let Ok(Some(prev)) = crate::store::kv().get(&pub_key) {
+                        if String::from_utf8_lossy(&prev) == int_rating.to_string() {
+                            continue;
+                        }
                     }
-                }
-                let uri = format!("setRating?id={}&rating={}&u={user}", t.id, int_rating);
-                match host::subsonicapi::call(&uri) {
-                    Ok(_) => {
-                        crate::wasm::log_debug(&format!(
-                            "star: {} -> {}/5 (full={}, half={}, skips={})",
-                            t.path, int_rating, t.full, t.half, t.skips
-                        ));
-                        let _ = crate::store::kv().set(&pub_key, int_rating.to_string().into_bytes());
-                        published += 1;
+                    let uri = format!("setRating?id={}&rating={}&u={user}", t.id, int_rating);
+                    match host::subsonicapi::call(&uri) {
+                        Ok(_) => {
+                            crate::wasm::log_debug(&format!(
+                                "star: {} -> {}/5 (full={}, half={}, skips={})",
+                                t.path, int_rating, t.full, t.half, t.skips
+                            ));
+                            let _ =
+                                crate::store::kv().set(&pub_key, int_rating.to_string().into_bytes());
+                            published += 1;
+                        }
+                        Err(e) => crate::wasm::log_warn(&format!(
+                            "setRating {} ({}): {e}",
+                            t.path, t.id
+                        )),
                     }
-                    Err(e) => crate::wasm::log_warn(&format!(
-                        "setRating {} ({}): {e}",
-                        t.path, t.id
-                    )),
                 }
                 // Loved = rating >= threshold (default 3): star (favorite) tracks
                 // at/above it, unstar those below, so Navidrome's heart matches.
@@ -741,15 +780,27 @@ pub mod host_stats {
                             .map(|n| n.to_string_lossy().to_string())
                             .unwrap_or_default();
                         if !album_name.is_empty() {
-                            match crate::lidarr::host_lidarr::set_track_rating(
-                                cfg, &album_name, &t.artist, &t.title, stars,
-                            ) {
-                                Ok(Some(_)) => lidarr_track_ops += 1,
-                                Ok(None) => {} // track not in Lidarr
-                                Err(e) => crate::wasm::log_warn(&format!(
-                                    "Lidarr track setRating {} - {}: {e}",
-                                    t.artist, t.title
-                                )),
+                            // Differ-check: only push when this track's rating
+                            // actually changed (re-pushing identical values
+                            // every pass spams Lidarr for nothing).
+                            let rk = format!(
+                                "rating.pub.lt.{:016x}",
+                                crate::state::fnv1a64(&format!("{}|{}", t.artist, t.title))
+                            );
+                            if !rating_already_pushed(&rk, stars) {
+                                match crate::lidarr::host_lidarr::set_track_rating(
+                                    cfg, &album_name, &t.artist, &t.title, stars,
+                                ) {
+                                    Ok(Some(_)) => {
+                                        lidarr_track_ops += 1;
+                                        rating_mark_pushed(&rk, stars);
+                                    }
+                                    Ok(None) => {} // track not in Lidarr
+                                    Err(e) => crate::wasm::log_warn(&format!(
+                                        "Lidarr track setRating {} - {}: {e}",
+                                        t.artist, t.title
+                                    )),
+                                }
                             }
                         }
                     }
@@ -773,17 +824,26 @@ pub mod host_stats {
                                 None
                             };
                             if let Some(album_stars) = album_rating_for(&album_dir, nfo_rating) {
-                                if let Some(album) = crate::lidarr::host_lidarr::find_album(
-                                    cfg, &album_name, &t.artist,
-                                ) {
-                                    match crate::lidarr::host_lidarr::set_album_rating(
-                                        cfg, album.id, album_stars,
+                                let rk = format!(
+                                    "rating.pub.la.{:016x}",
+                                    crate::state::fnv1a64(&format!("{}|{}", album_dir, t.artist))
+                                );
+                                if !rating_already_pushed(&rk, album_stars) {
+                                    if let Some(album) = crate::lidarr::host_lidarr::find_album(
+                                        cfg, &album_name, &t.artist,
                                     ) {
-                                        Ok(()) => lidarr_album_ops += 1,
-                                        Err(e) => crate::wasm::log_warn(&format!(
-                                            "Lidarr album setRating {} - {}: {e}",
-                                            t.artist, album_name
-                                        )),
+                                        match crate::lidarr::host_lidarr::set_album_rating(
+                                            cfg, album.id, album_stars,
+                                        ) {
+                                            Ok(()) => {
+                                                lidarr_album_ops += 1;
+                                                rating_mark_pushed(&rk, album_stars);
+                                            }
+                                            Err(e) => crate::wasm::log_warn(&format!(
+                                                "Lidarr album setRating {} - {}: {e}",
+                                                t.artist, album_name
+                                            )),
+                                        }
                                     }
                                 }
                             }
@@ -826,23 +886,38 @@ pub mod host_stats {
                     if let Ok(tagged) = lofty::read_from_path(&t.path) {
                         use lofty::prelude::*;
                         if let Some(tag) = tagged.primary_tag() {
-                            // Track rating (recording MBID)
+                            // Track rating (recording MBID) — differ-check so
+                            // an unchanged value isn't re-posted every pass.
                             if let Some(rec_mbid) = tag.get_string(&ItemKey::MusicBrainzRecordingId) {
                                 if !rec_mbid.is_empty() {
-                                    crate::favorites::host_favorites::listenbrainz_rate_track(
-                                        cfg, rec_mbid, stars,
-                                    );
-                                    lb_ops += 1;
+                                    let rk = format!("rating.pub.lb.t.{rec_mbid}");
+                                    if !rating_already_pushed(&rk, stars)
+                                        && crate::favorites::host_favorites::listenbrainz_rate_track(
+                                            cfg,
+                                            rec_mbid,
+                                            stars,
+                                        )
+                                    {
+                                        rating_mark_pushed(&rk, stars);
+                                        lb_ops += 1;
+                                    }
                                 }
                             }
                             // Album rating: look up release_group_mbid from
                             // MusicBrainz cache, then rate on ListenBrainz.
                             if let Some(rel_mbid) = tag.get_string(&ItemKey::MusicBrainzReleaseId) {
                                 if let Some(rg_mbid) = crate::musicbrainz::release_group_for_release(rel_mbid) {
-                                    crate::favorites::host_favorites::listenbrainz_rate_album(
-                                        cfg, &rg_mbid, stars,
-                                    );
-                                    lb_ops += 1;
+                                    let rk = format!("rating.pub.lb.a.{rg_mbid}");
+                                    if !rating_already_pushed(&rk, stars)
+                                        && crate::favorites::host_favorites::listenbrainz_rate_album(
+                                            cfg,
+                                            &rg_mbid,
+                                            stars,
+                                        )
+                                    {
+                                        rating_mark_pushed(&rk, stars);
+                                        lb_ops += 1;
+                                    }
                                 }
                             }
                             // Collect artist ratings for averaging.
@@ -857,15 +932,23 @@ pub mod host_stats {
                     }
                 }
             }
-            // Submit average artist ratings to ListenBrainz.
+            // Submit average artist ratings to ListenBrainz (differ-checked
+            // against the last pushed average).
             for (mbid, ratings) in &artist_ratings {
                 if !ratings.is_empty() {
                     let avg = ratings.iter().sum::<f64>() / ratings.len() as f64;
                     let avg_rounded = (avg * 2.0).round() / 2.0; // half-star steps
-                    crate::favorites::host_favorites::listenbrainz_rate_artist(
-                        cfg, mbid, avg_rounded,
-                    );
-                    lb_ops += 1;
+                    let rk = format!("rating.pub.lb.r.{mbid}");
+                    if !rating_already_pushed(&rk, avg_rounded)
+                        && crate::favorites::host_favorites::listenbrainz_rate_artist(
+                            cfg,
+                            mbid,
+                            avg_rounded,
+                        )
+                    {
+                        rating_mark_pushed(&rk, avg_rounded);
+                        lb_ops += 1;
+                    }
                 }
             }
             if lb_ops > 0 {
@@ -879,6 +962,9 @@ pub mod host_stats {
                 "star: published {published} rating(s), {loved_ops} loved-status change(s) to Navidrome"
             ));
         }
+        // Remember the count for the dashboard heartbeat (R13).
+        let _ = crate::store::kv()
+            .set("star.lastpub", published.to_string().into_bytes());
         Ok(published)
     }
 
@@ -924,7 +1010,20 @@ pub mod host_stats {
                                 ..Default::default()
                             };
                             t.loved = true;
-                            t = seed_initial_rating(t, 0, true);
+                            // Numeric Navidrome rating (set in the UI or by
+                            // another Subsonic client) seeds directly when
+                            // present; the loved-floor (3.0) applies only to
+                            // starred entries that carry no rating — the old
+                            // code ignored `rating` entirely (R5).
+                            let rating = song
+                                .get("rating")
+                                .and_then(|r| r.as_f64())
+                                .unwrap_or(0.0);
+                            t = if rating > 0.0 {
+                                seed_from_rating(t, rating)
+                            } else {
+                                seed_initial_rating(t, 0, true)
+                            };
                             save_star(&t);
                             seeded += 1;
                         }
@@ -1224,6 +1323,19 @@ pub mod host_stats {
     /// per the configured mode (exclude/third/lessThanHalf/half). No files moved.
     /// Needs apply mode + filterUrl; runs when keyword filtering or skip-content
     /// limiting is enabled.
+    /// Ratings published by the most recent stats_heavy pass — the dashboard
+    /// heartbeat renders this (it was hardcoded0 before, so the webhook
+    /// always showed "0 rating(s) published").
+    pub fn last_published_count() -> i64 {
+        crate::store::kv()
+            .get("star.lastpub")
+            .ok()
+            .flatten()
+            .and_then(|v| String::from_utf8(v).ok())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0)
+    }
+
     /// Read a title-registry KV key (ndcat.*) as a string vector.
     fn registry_titles(key: &str) -> Vec<String> {
         crate::store::kv()
@@ -1657,6 +1769,16 @@ mod tests {
         let idle_msg = describe(&idle, 0, 0, 0, 0);
         assert!(idle_msg.contains("no playback activity observed"), "{}", idle_msg);
         assert!(idle_msg.contains("40 full plays, 9 skips across 27 tracked songs"), "{}", idle_msg);
+    }
+
+    #[test]
+    fn avg_rating_averages_sources_and_clamps() {
+        assert_eq!(avg_rating(&[]), None);
+        assert_eq!(avg_rating(&[4.0]), Some(4.0));
+        assert_eq!(avg_rating(&[5.0, 3.0]), Some(4.0));
+        assert_eq!(avg_rating(&[4.5, 4.0, 3.5]), Some(4.0));
+        // Out-of-range junk from a source clamps into the 0-5 band.
+        assert_eq!(avg_rating(&[6.0, 7.0]), Some(5.0));
     }
 
     #[test]

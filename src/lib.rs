@@ -775,6 +775,7 @@ pub(crate) mod wasm {
                             "filtered": filtered,
                             "nowPlaying": report.now_playing,
                             "warnings": collect_warnings(&cfg),
+                            "ratings": crate::stats::host_stats::last_published_count(),
                             "tasks": task_log(),
                         })
                         .to_string();
@@ -792,7 +793,13 @@ pub(crate) mod wasm {
                         {
                             let _ = enqueue("stats_heavy", 0, "", "");
                         }
-                        Ok(crate::stats::describe(&report, picks, filtered, 0, 0))
+                        Ok(crate::stats::describe(
+                            &report,
+                            picks,
+                            filtered,
+                            crate::stats::host_stats::last_published_count().max(0) as usize,
+                            0,
+                        ))
                     }
                     Err(e) => {
                         crate::wasm::log_warn(&format!(
