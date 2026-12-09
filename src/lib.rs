@@ -248,42 +248,13 @@ pub(crate) mod wasm {
                 cfg.mode,
                 cfg.libraries
             ));
-            log_library_inventory();
-            // Post an initial integration-health snapshot so the webhook
-            // dashboard shows status even before the first scheduled pass.
-            if !cfg.log_webhook_url.trim().is_empty() {
-                let status = serde_json::json!({
-                    "ts": state::now_ts(),
-                    "mode": mode_label(&cfg),
-                    "inProgress": false,
-                    "integrations": integration_health(&cfg),
-                    "warnings": collect_warnings(&cfg),
-                })
-                .to_string();
-                post_webhook(&cfg, &status);
-                // Pass Subsonic credentials to webhook for background starred pull.
-                // The webhook pulls starred periodically and caches to a JSON
-                // file that the stats arm reads (instant, no WASM deadline
-                // issues).
-                let user = crate::wasm::scan_user(&cfg);
-                if !user.is_empty() && !cfg.navidrome_admin_password.is_empty() {
-                    let creds = serde_json::json!({
-                        "songs": [],
-                        "user": user,
-                        "baseUrl": cfg.navidrome_url.trim().trim_end_matches('/'),
-                        "password": cfg.navidrome_admin_password,
-                    });
-                    let req = host::http::HTTPRequest {
-                        method: "POST".into(),
-                        url: format!("{}/starred/pull", cfg.log_webhook_url.trim()),
-                        headers: std::collections::HashMap::new(),
-                        no_follow_redirects: false,
-                        body: creds.to_string().into_bytes(),
-                        timeout_ms: 5_000,
-                    };
-                    let _ = host::http::send(req);
-                }
-            }
+            // Registration FIRST, status post LAST. The post runs live HTTP
+            // probes (integration_health + collect_warnings: AcoustID, Lidarr
+            // base resolution, AudioMuse 20s timeout, Last.fm auth) which have
+            // repeatedly pushed init past Navidrome's 30s deadline — and
+            // anything registered after that point (queue, resume, schedules)
+            // never ran, leaving the plugin fully dormant. Order flipped so a
+            // slow probe can no longer cost the pipeline its scheduler.
             // Create the organize queue. Concurrency 1 keeps per-album scans
             // coherent (only one album mid-move when a scan runs).
             let _ = host::task::create_queue(
@@ -418,6 +389,46 @@ pub(crate) mod wasm {
                     host::scheduler::schedule_recurring(&cfg.meta_refresh_cron, "meta_refresh", "nd-organizer-meta-refresh")
                 {
                     log_warn(&format!("schedule meta-refresh: {e}"));
+                }
+            }
+            // Initial status snapshot for the webhook dashboard — posted LAST
+            // and deliberately probe-free. integration_health/collect_warnings
+            // do live HTTP (Last.fm login, AudioMuse 20s probe) plus real
+            // filesystem write-probes per library; together they blew Navidrome's
+            // 30s init deadline on every start (queue/schedules never
+            // registered → plugin dormant). The pipeline's own status posts
+            // (walk/enrich/scan, seconds later) carry the full integration
+            // health and warnings, so init only announces liveness here.
+            log_library_inventory();
+            if !cfg.log_webhook_url.trim().is_empty() {
+                let status = serde_json::json!({
+                    "ts": state::now_ts(),
+                    "mode": mode_label(&cfg),
+                    "inProgress": false,
+                })
+                .to_string();
+                post_webhook(&cfg, &status);
+                // Pass Subsonic credentials to webhook for background starred pull.
+                // The webhook pulls starred periodically and caches to a JSON
+                // file that the stats arm reads (instant, no WASM deadline
+                // issues).
+                let user = crate::wasm::scan_user(&cfg);
+                if !user.is_empty() && !cfg.navidrome_admin_password.is_empty() {
+                    let creds = serde_json::json!({
+                        "songs": [],
+                        "user": user,
+                        "baseUrl": cfg.navidrome_url.trim().trim_end_matches('/'),
+                        "password": cfg.navidrome_admin_password,
+                    });
+                    let req = host::http::HTTPRequest {
+                        method: "POST".into(),
+                        url: format!("{}/starred/pull", cfg.log_webhook_url.trim()),
+                        headers: std::collections::HashMap::new(),
+                        no_follow_redirects: false,
+                        body: creds.to_string().into_bytes(),
+                        timeout_ms: 5_000,
+                    };
+                    let _ = host::http::send(req);
                 }
             }
             Ok(())

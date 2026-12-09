@@ -3392,13 +3392,19 @@ pub fn plan_enrich_step(
                     }
                 }
             }
-            // Pass 2: Verify acoustic performance — trust but verify.
+            // Pass 2: Verify acoustic performance - trust but verify.
             // If labeled "(Acoustic)", verify via librosa harmonic ratio and strip if not acoustic.
             // If not labeled but IS acoustic, append "(Acoustic)" to title.
             // Acoustic = high harmonic content relative to percussive (HPSS separation).
+            // Own budget window: sharing enrich_start with pass 1 meant a slow
+            // instrumental pass always exhausted the shared 15s enrich_budget
+            // first, so pass 2's past() check broke instantly and acoustic
+            // verification never ran here. Bounded by the overall task budget
+            // so the task still cannot overrun the 30s host deadline.
+            let acoustic_start = std::time::SystemTime::now();
             if cfg.verify_acoustic && !cfg.essentia_url.trim().is_empty() {
                 for (rel, tags) in &files {
-                    if past(enrich_start, enrich_budget) { break; }
+                    if past(acoustic_start, enrich_budget) || past(enrich_start, task_budget) { break; }
                     let title = tags.title.clone();
                     let abs = abs_of(rel);
                     // Custom meta flag: checked once, ever (see instrumental).
@@ -4395,7 +4401,9 @@ fn basename(rel: &str) -> &str {
 
 /// Query Essentia `/instrumental-check` (with KV cache keyed by sidecar path).
 /// Returns `None` on network/timeout/HTTP failure so callers never strip a valid
-/// label on transient errors.
+/// label on transient errors. The acoustic path passes `vocalRatio: true` —
+/// without it the sidecar skips HPSS and always returns `vocalRatio: 0.0`,
+/// which makes `is_acoustic_from_val` derive false for every track.
 fn essentia_check_instrumental(
     cfg: &Config,
     library_id: i32,
@@ -4407,11 +4415,23 @@ fn essentia_check_instrumental(
     let cache_key = format!("{cache_prefix}:{path_str}");
     if let Ok(Some(v)) = crate::store::kv().get(&cache_key) {
         if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&v) {
-            return Some(val);
+            // Never trust a cached failure (pre-3.1.8 mount paths cached
+            // {"ok":false} permanently) — drop it and re-query.
+            if val.get("ok").and_then(|b| b.as_bool()) == Some(false) {
+                let _ = crate::store::kv().delete(&cache_key);
+            } else {
+                return Some(val);
+            }
         }
     }
     let base = cfg.essentia_url.trim().trim_end_matches('/');
-    let body = serde_json::json!({"path": path_str});
+    // Only the acoustic verdict derives from vocalRatio; the instrumental
+    // path uses the voice classifier and would just pay for unused HPSS.
+    let body = if cache_prefix == "acoustic" {
+        serde_json::json!({"path": path_str, "vocalRatio": true})
+    } else {
+        serde_json::json!({"path": path_str})
+    };
     let mut headers = std::collections::HashMap::new();
     headers.insert("Content-Type".into(), "application/json".into());
     let req = nd_pdk::host::http::HTTPRequest {
@@ -4424,7 +4444,12 @@ fn essentia_check_instrumental(
     };
     match nd_pdk::host::http::send(req) {
         Ok(Some(resp)) if resp.status_code == 200 => {
-            let val: serde_json::Value = serde_json::from_slice(&resp.body).ok().unwrap_or_default();
+            let val: serde_json::Value = serde_json::from_slice(&resp.body).ok()?;
+            // Cache only successes: a cached {"ok":false} pins a bad verdict
+            // (or a stale mount path) for the life of the key.
+            if val.get("ok").and_then(|b| b.as_bool()) == Some(false) {
+                return None;
+            }
             let _ = crate::store::kv().set(&cache_key, resp.body);
             Some(val)
         }
