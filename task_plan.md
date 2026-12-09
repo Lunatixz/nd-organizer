@@ -53,12 +53,15 @@ Make three realities hold in the live nd-organizer deployment, and keep user-fac
 - [ ] Verify every file gets checked (watch gates: Lidarr should_write_tags, empty titles)
 - [ ] Filename sync: title tag changes reach filenames (verify plan/move ordering; add rename if needed)
 
-### Phase 5 — Truth 3b: ND_HOLIDAY + ND_CLASSICAL + proxy filter
-- [ ] Tag constants + write/read plumbing (mirror ND_* flag mechanism)
-- [ ] Classification logic: genre + title/keyword + folder derivation
-- [ ] New config checkbox (manifest schema + uiSchema + Rust config)
-- [ ] Proxy: consume the classification under existing filter rules
-- [ ] Settings push payload extended (if that is the existing mechanism)
+### Phase 5 — Truth 3b: ND_HOLIDAY + ND_CLASSICAL + proxy filter — **deployed** ✅ (commit 39bd020)
+- [x] Tag constants FLAG_HOLIDAY/FLAG_CLASSICAL (presence = category; absence re-evaluated per pass)
+- [x] Classifier: `is_holiday` (genre tokens + curated title/album phrases; bare "holiday"/"noel" excluded; word-bounded "santa") + `is_classical` (genre-only — titles collide with rock) + test matrix (119 tests)
+- [x] `classify_music_category`: in-file tag + `ndcat.*` title registry (title-keyed → moves never invalidate) — wired in plan_enrich + meta_refresh
+- [x] Config checkbox `filterHolidayClassical` (config.rs ×4 + manifest schema/uiSchema; guard test green) — **enabled live via config API** (string-shaped config; keys 161→162)
+- [x] Push: publish_filters holidayTitles/classicalTitles + flag (early-return gate extended)
+- [x] Proxy: hc_on drops under the SAME per-list COVERAGE groups; publish receiver + /status fields
+- [x] Deployed: proxy pushed (health via /status — no /health endpoint on proxy), plugin `b66cb8ed…` re-enabled
+- [ ] Watcher `watch_hc.ps1`: proxy hcFilter=True (live config pickup) + hcTitles>0 (classification flowing)
 
 ### Phase 5b — Lidarr request cycle (user-confirmed 2026-12-09)
 The full loop must close: **incomplete album (meeting user settings) → add to Lidarr → Lidarr downloads → lands in `/unsorted` → nd-organizer processes it into `/music`.**

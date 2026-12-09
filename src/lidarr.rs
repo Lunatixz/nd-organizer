@@ -130,6 +130,23 @@ pub fn parse_single(val: &Value, artist: &str, title: &str) -> Option<LidarrSing
     })
 }
 
+/// Pure decision for the "add it to Lidarr" half of the incomplete-album
+/// flow: Lidarr knows the album but doesn't monitor it, the artist is
+/// monitored (pausing an artist is the user's call), and Lidarr's own track
+/// count shows the local copy missing at least one track. One-time
+/// activation — afterwards the monitored path (`incomplete_monitored`)
+/// takes over.
+pub fn should_monitor_incomplete(
+    track_count: Option<i64>,
+    local_tracks: usize,
+    monitored: bool,
+    artist_monitored: bool,
+) -> bool {
+    artist_monitored
+        && !monitored
+        && track_count.is_some_and(|tc| tc > local_tracks as i64)
+}
+
 #[cfg(target_arch = "wasm32")]
 pub mod host_lidarr {
     use crate::config::Config;
@@ -470,6 +487,86 @@ pub mod host_lidarr {
         send_command(cfg, &format!("{{\"name\":\"AlbumSearch\",\"albumIds\":[{album_id}]}}"))
     }
 
+    /// Case B of the incomplete-album flow (see `should_monitor_incomplete`):
+    /// returns the Lidarr album id when an unmonitored-but-known album is
+    /// missing tracks locally.
+    pub fn unmonitored_incomplete(
+        cfg: &Config,
+        local_tracks: usize,
+        album: &str,
+        artist: &str,
+    ) -> Option<i64> {
+        let a = find_album(cfg, album, artist)?;
+        if !should_monitor_incomplete(
+            a.track_count,
+            local_tracks,
+            a.monitored,
+            a.artist_monitored,
+        ) {
+            crate::log::debug(&format!(
+                "Lidarr: '{artist}' - '{album}' not due for monitoring (album={}, artist={}, lidarr_tracks={:?}, local={local_tracks})",
+                a.monitored, a.artist_monitored, a.track_count
+            ));
+            return None;
+        }
+        Some(a.id)
+    }
+
+    /// Turn monitoring on for an album Lidarr knows but doesn't monitor and
+    /// run AlbumSearch — the "we add it to Lidarr to download" half of the
+    /// cycle (download → import → /unsorted → nd-organizer processes it).
+    /// GET→PUT the FULL resource (never partial — a partial PUT could clobber
+    /// the record), cascade releases, and flip track monitoring too so the
+    /// search has monitored missing tracks to find.
+    pub fn monitor_and_search(cfg: &Config, album_id: i64) -> Result<(), String> {
+        let base = base_url(cfg);
+        let url = format!("{base}/api/v1/album/{album_id}");
+        let mut v = match lidarr_send(cfg, "GET", url.clone(), vec![])? {
+            Some(resp) if resp.status_code == 200 => {
+                serde_json::from_slice::<Value>(&resp.body).map_err(|e| e.to_string())?
+            }
+            Some(resp) => return Err(format!("Lidarr GET album HTTP {}", resp.status_code)),
+            None => return Err("Lidarr GET album: no response".into()),
+        };
+        v["monitored"] = Value::Bool(true);
+        if let Some(rel) = v.get_mut("releases").and_then(|r| r.as_array_mut()) {
+            for r in rel {
+                r["monitored"] = Value::Bool(true);
+            }
+        }
+        match lidarr_send(cfg, "PUT", url, v.to_string().into_bytes())? {
+            Some(resp) if (200..300).contains(&resp.status_code) => {}
+            Some(resp) => return Err(format!("Lidarr PUT album HTTP {}", resp.status_code)),
+            None => return Err("Lidarr PUT album: no response".into()),
+        }
+        // AlbumSearch works off monitored tracks — flip the album's
+        // unmonitored tracks as well (partial track PUT mirrors the
+        // proven set_track_rating pattern).
+        let turl = format!("{base}/api/v1/track?albumId={album_id}");
+        if let Some(resp) = lidarr_send(cfg, "GET", turl, vec![])? {
+            if resp.status_code == 200 {
+                if let Ok(tracks) = serde_json::from_slice::<Vec<Value>>(&resp.body) {
+                    for t in &tracks {
+                        if t.get("monitored").and_then(|m| m.as_bool()) == Some(false) {
+                            let Some(tid) = t.get("id").and_then(|i| i.as_i64()) else {
+                                continue;
+                            };
+                            let body =
+                                serde_json::json!({"monitored": true}).to_string().into_bytes();
+                            let _ = lidarr_send(
+                                cfg,
+                                "PUT",
+                                format!("{base}/api/v1/track/{tid}"),
+                                body,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+        force_search(cfg, album_id)
+    }
+
     /// Tell Lidarr to refresh an artist so its file paths stay in sync after the
     /// organizer moves files. Only meaningful for artists Lidarr tracks.
     pub fn refresh_artist(cfg: &Config, artist_id: i64) -> Result<(), String> {
@@ -557,6 +654,21 @@ pub mod host_lidarr {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn monitor_incomplete_decision_matrix() {
+        // Artist monitored + album unmonitored + Lidarr has more tracks -> act.
+        assert!(should_monitor_incomplete(Some(12), 9, false, true));
+        // Any missing track counts for the one-time activation.
+        assert!(should_monitor_incomplete(Some(12), 11, false, true));
+        // Already monitored -> the incomplete_monitored path owns it.
+        assert!(!should_monitor_incomplete(Some(12), 9, true, true));
+        // Paused artist -> user's decision, don't touch.
+        assert!(!should_monitor_incomplete(Some(12), 9, false, false));
+        // Complete locally / unknown count -> nothing to download.
+        assert!(!should_monitor_incomplete(Some(12), 12, false, true));
+        assert!(!should_monitor_incomplete(None, 3, false, true));
+    }
 
     #[test]
     fn parses_album_resource() {

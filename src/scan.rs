@@ -2678,6 +2678,34 @@ pub fn plan_move_step(
                         Err(e) => crate::wasm::log_warn(&format!("Lidarr AlbumSearch failed: {e}")),
                     }
                 }
+            } else if cfg.mode == Mode::Apply
+                && remain_ms(move_start, task_budget) >= 12_000
+                && crate::net::throttle("lidarr-monitor-album", 5_000)
+            {
+                // Case B: Lidarr knows the album but doesn't monitor it —
+                // turn monitoring on + AlbumSearch so it downloads. The user's
+                // config routes Lidarr imports into /unsorted, where the next
+                // pass processes them. Apply-mode only: monitoring is a real
+                // mutation, dry-run must not reach Lidarr.
+                if let Some(album_id) = crate::lidarr::host_lidarr::unmonitored_incomplete(
+                    cfg,
+                    info.track_count,
+                    &info.album,
+                    &info.album_artist,
+                ) {
+                    crate::wasm::log_info(&format!(
+                        "Lidarr: '{}' - '{}' incomplete and unmonitored; monitoring + AlbumSearch (album {album_id})",
+                        info.album_artist, info.album
+                    ));
+                    match crate::lidarr::host_lidarr::monitor_and_search(cfg, album_id) {
+                        Ok(()) => {
+                            crate::wasm::log_info("Lidarr: album monitored, AlbumSearch submitted")
+                        }
+                        Err(e) => crate::wasm::log_warn(&format!(
+                            "Lidarr monitor+search failed: {e}"
+                        )),
+                    }
+                }
             }
         }
         // Full release tracklist for leftover validation (cached 7d; None when
