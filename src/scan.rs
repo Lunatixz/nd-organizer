@@ -2706,8 +2706,21 @@ pub fn plan_move_step(
             "fillers": plan.fillers.len(),
         }));
 
-        if cfg.mode == Mode::Apply && !plan.moves.is_empty() {
-            crate::organizer::apply_group_plan(&root, &plan, cfg)?;
+        // D4: a perfectly-named group produces no file renames (moves empty
+        // — every file already sits at its target) but still lives in the
+        // SOURCE library. The cross-library folder move used to hide behind
+        // the same `!moves.is_empty()` gate, so correctly-named albums never
+        // left /unsorted — a drain blocker. Open the block when the folder
+        // actually has somewhere else to go (roots differ); apply_group_plan
+        // still only runs when there are renames to perform.
+        let cross_lib_pending = !cfg.move_destination_library.trim().is_empty()
+            && crate::wasm::resolve_library_id(&cfg.move_destination_library)
+                .and_then(|id| lib_root(id).ok())
+                .is_some_and(|dest_root| dest_root != root);
+        if cfg.mode == Mode::Apply && (!plan.moves.is_empty() || cross_lib_pending) {
+            if !plan.moves.is_empty() {
+                crate::organizer::apply_group_plan(&root, &plan, cfg)?;
+            }
             if !cfg.move_destination_library.is_empty() {
                 let dest_id = crate::wasm::resolve_library_id(&cfg.move_destination_library);
                 if let Some(dest_id) = dest_id {
@@ -4479,10 +4492,13 @@ fn essentia_fetch_job(base: &str, id: &str) -> EssentiaJobPoll {
         headers: std::collections::HashMap::new(),
         no_follow_redirects: false,
         body: vec![],
-        // Status GETs answer in ms; a hung sidecar must fail the round fast —
-        // the caller breaks on the first transport failure, so this bounds a
-        // whole poll round well inside the scheduler's 30s deadline.
-        timeout_ms: 5_000,
+        // Status GETs answer in ms; a hung or GIL-starved sidecar (heavy
+        // analysis holds the interpreter) must fail the round fast — the
+        // caller breaks on the first transport failure, so this bounds a
+        // whole poll round well inside the scheduler's 30s deadline. 15s:
+        // the old5s lost races to multi-second analyses and gave up on
+        // healthy jobs ("unreachable x20").
+        timeout_ms: 15_000,
     };
     match nd_pdk::host::http::send(req) {
         Ok(Some(resp)) if resp.status_code == 200 => {

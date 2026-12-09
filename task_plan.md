@@ -29,15 +29,24 @@ Make three realities hold in the live nd-organizer deployment, and keep user-fac
 - [x] Explore: rating system (findings.md R1-R14)
 - [x] D1 root cause proven with disk mtimes (stale frozen list mtimes vs tag-write-moved mtimes)
 
-### Phase 2 — Truth 1: Unknown → 0
-- [ ] Close resolution-chain gaps (fingerprint → folder → filename → NFO fallbacks)
-- [ ] Handle unverifiable files so they still get real metadata (no skip-to-nowhere)
-- [ ] Audit query → 0 unknowns after pipeline pass; regression guard
+### Phase 2 — Truth 1: Unknown → 0 — **batch 1 deployed** ✅ (commit 1556dff)
+- [x] G1: first-ever album-tag writer — precise `is_placeholder_album`/`is_placeholder_title` (never eat "Unknown Pleasures"), `resolve_placeholder_album` chain (album_artist comp-name → folder segment minus buckets), `fill_placeholder_album` in plan_enrich + meta_refresh, `album_info_from_tags` placeholder-aware (folder fallbacks now fire; VA album_artist preserved)
+- [x] G3: send-gate force-keeps `forceRefingerprintUnknownArtist` candidates (flag no longer churns them every pass without fingerprinting)
+- [x] G4: `fill_missing_from_mb` placeholder-aware (title/artist) + fills album from `MbRelease.title`; autotag outer gate accepts placeholder titles
+- [x] Tests: placeholder matrix (118 total)
+- [ ] G2 residual (exempt files with placeholder artist — covered in practice by live force toggle)
+- [ ] G7 compilations: album_artist collapse still unifying-only
+- [ ] G8 deep-unknowns still route to "Unknown Artist/" folder until fingerprint resolves (verify now runs for them)
+- [ ] G9 null-tag drop: add visibility log (dormant with parseFilenames=on)
+- [ ] Audit query → unknowns trending to 0 (watch meta_refresh/enrich logs for `album: filled`)
 
 ### Phase 3 — Truth 2: drain /unsorted
-- [ ] Ensure unverified/unmatchable files cannot strand in /unsorted (depends on Phase 2)
-- [ ] Confirm move + enrich coverage for all 30,818 lib2 files
-- [ ] Post-drain cleanup: empty dirs inside /unsorted removed; verify folder empty of audio
+- [x] D1 verify give-up/mtime-repair — **deployed + confirmed live (group ran for lib1 after weeks)**
+- [ ] D3 plan.skipped (target collision) retry identically forever → needs re-plan/dedup handling
+- [ ] D4 all-kept group → cross-library move skipped (scan.rs:2600 gate)
+- [x] D5 config audit (cleanup+prune ON, no excludes, maxAlbums 40000) — nothing to change
+- [x] D6 root never deleted by design — sub-dirs cleaned; root stays (library mount)
+- [ ] Post-drain verification: /unsorted = 0 audio files + empty dirs swept
 
 ### Phase 4 — Truth 3a: instrumental/acoustic full coverage
 - [ ] Verify every file gets checked (watch gates: Lidarr should_write_tags, empty titles)

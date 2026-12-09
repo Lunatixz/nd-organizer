@@ -103,6 +103,15 @@ Holiday classification ALSO helps Truth 1: the `[Unknown Album]` holiday corpus 
 
 ## Code map
 
+## Incident log
+
+### 2026-12-09 ~15:30-17:24Z — navidrome.db SQLITE_CORRUPT_INDEX (transient, healed)
+- **Symptoms**: 16× `database disk image is malformed` (sqliteCode=11, extended=267=SQLITE_CORRUPT_INDEX) on `UPDATE album`/scanner phase-3 refresh + one `UPDATE user` context-deadline; scanner `Finished with error` at17:24. First error15:30:44 (≈ right after D1 deploy → tag-write/rescan storm).
+- **State at assessment (17:40)**: full `PRAGMA integrity_check` = **ok**; errors STOPPED when scanner gave up (17:24); WAL was287MB (dead frames, already checkpointed but never truncated).
+- **Actions**: hot backup `/data/db-backups/navidrome-20261209-1745.db` (562MB, quick_check ok); `wal_checkpoint(TRUNCATE)` → WAL0 (main db unchanged — reclaim only); recurrence watcher `watch_db_corruption.ps1` (60min).
+- **Working theory**: intermittent I/O-layer fault under scanner write-storm (NOT the morning SMB cause — nothing touched the file over SMB since recovery; plugin writes files+mysql-sidecar KV only, never navidrome.db). If it recurs → full rebuild via the morning playbook (healthy-table copy + FTS backfill + triggers + swap).
+- **Sidecar note**: essentia status polls sometimes lose to GIL-hogs during heavy analysis (5s timeout → "unreachable ×20" give-ups; files self-heal by re-queue). Candidate fix: poll timeout 5s→15s (round stays <30s callback deadline due to transport-break).
+
 ## Sidecar deployment facts (this session)
 - Portainer REST: http://192.168.0.21:9000/api, X-Api-Key (endpoint 13). No MCP configured in session.
 - Container exec start route: `POST /api/endpoints/13/docker/exec/{execId}/start` (NOT /api/exec/{id}/start).

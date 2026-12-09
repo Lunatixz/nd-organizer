@@ -23,13 +23,11 @@
 - Pipeline map → D1 root-caused + fixed; G1-G9 (Unknown), D2-D6 (drain), F1 (rename-on-write) queued as Phase 2/3/3a.
 - Ratings map → R1-R14; works-vs-gap split recorded; base-rating config question DEFERRED to Phase 4 (non-blocking).
 
-### D1 deployed (this session)
-- Fix in `_complete_verify_job` (scan.rs): transient failures → refresh mtime from disk (or drop if file gone); hard failures → KV failcount cap (5/10); success clears history.
-- Built + installed + re-enabled: new .ndp sha 86f53c8d (was 890c6db17), Navidrome reloaded (auto-disable → re-enabled via API).
-- Watcher `watch_d1_fix.ps1` (sh background) waiting for lib1's 45-file list to clear + group to run.
+### Deployed this session (2 commits)
+1. `d7832b3` — async essentia job API (sidecar batch/job endpoints + plugin submit/poll/apply).
+2. `1556dff` — **D1** verify mtime-repair (LIVE-CONFIRMED: lib1 `kind=group` ran after weeks stuck) + **G1** first album-tag writer + **G3** force-refingerprint send-gate fix + **G4** placeholder-aware MB fill. Gates: 118 tests, clippy forced-clean, wasm. Deployed as .ndp `c4afb490…`, re-enabled.
+- Earlier deploy: .ndp `86f53c8d…` (D1 only).
 
-### Open/waiting
-- [ ] D1 watcher notification (45-file list → verification complete → group)
-- [ ] Essentia cycle watcher (6h, sh background) for first batch submit→apply
-- [ ] Phase 2 implementation (G1 album-tag fill, G3 send-gate, G4 placeholder-aware MB fill, G9 null-tag guard)
-- [ ] Phase 4 ratings: R1 avg, R4 skip-0, R5 read Navidrome numeric ratings, R6 differ-checks, R7 newest-wins where dates exist, R11 double-scrobble, R13 dashboard counter — plus deferred base-rating config question
+### Live watchers
+- [ ] Essentia cycle watcher (6h) — first batch submit→apply after lib2 verify drains
+- [ ] D1 watcher DONE (group confirmed15:13:38Z)
