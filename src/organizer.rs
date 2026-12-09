@@ -432,6 +432,51 @@ pub fn is_placeholder_album_artist(s: &str) -> bool {
     crate::tags::is_unknown_artist(s) || is_various_marker(s)
 }
 
+/// Recover an album name for a file whose album tag is a placeholder.
+/// Order: album_artist when it carries the compilation name (live inbox
+/// corpus: artist==album_artist=="Silver Bells" with album="[Unknown Album]"),
+/// else the folder segment minus known bucket names. None when nothing
+/// sensible survives — callers keep the placeholder for the fingerprint path.
+pub fn resolve_placeholder_album(t: &crate::tags::TrackTags, folder: &str) -> Option<String> {
+    let aa = t.album_artist.trim();
+    if !aa.is_empty()
+        && !crate::tags::is_unknown_artist(aa)
+        && !is_various_marker(aa)
+        && (t.artist.trim().eq_ignore_ascii_case(aa)
+            || crate::tags::is_unknown_artist(&t.artist))
+    {
+        return Some(aa.to_string());
+    }
+    let seg = folder.rsplit('/').next().unwrap_or("").trim();
+    // "(2003)" → "2003"; a real "Name (Year)" folder keeps its parens.
+    let seg = if seg.starts_with('(') && seg.ends_with(')') && seg.len() > 2 {
+        seg[1..seg.len() - 1].trim()
+    } else {
+        seg
+    };
+    if seg.is_empty() {
+        return None;
+    }
+    let low = seg.to_ascii_lowercase();
+    if matches!(
+        low.as_str(),
+        "singles"
+            | "single"
+            | "inbox"
+            | "unsorted"
+            | "music"
+            | "unknown artist"
+            | "various artists"
+            | "cd1"
+            | "cd2"
+            | "extras"
+            | "misc"
+    ) {
+        return None;
+    }
+    Some(seg.to_string())
+}
+
 /// The force-refingerprint gate (used by verify recompute and the verify
 /// result writer): keep a track in the verify list despite the mbid /
 /// `_acoustid_checked` exemptions while its artist is a placeholder and no
@@ -963,11 +1008,23 @@ pub fn album_info_from_tags(files: &[(String, TrackTags)]) -> AlbumInfo {
     let mut recordings: Vec<Recording> = Vec::new();
     let mut compilation = false;
     let mut release_type_from_tag = String::new();
-    for (_, t) in files {
-        if title.is_empty() {
+    for (rel, t) in files {
+        if title.is_empty() && !crate::tags::is_placeholder_album(&t.album) {
             title = t.album.clone();
         }
-        if artist.is_empty() {
+        if title.is_empty() {
+            // Placeholder album ("[Unknown Album]", "Unknown", ????): recover
+            // per-file from album_artist or the folder — the plugin had no
+            // album writer at all, so these survived every pipeline pass.
+            let folder = rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+            if let Some(v) = resolve_placeholder_album(t, folder) {
+                title = v;
+            }
+        }
+        if artist.is_empty()
+            && !(crate::tags::is_unknown_artist(&t.album_artist)
+                && !is_various_marker(&t.album_artist))
+        {
             artist = t.album_artist.clone();
         }
         if year.is_none() {

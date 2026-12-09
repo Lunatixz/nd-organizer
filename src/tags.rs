@@ -377,18 +377,37 @@ pub fn fill_missing_from_mb(
     path: &Path,
     title: &str,
     artist: &str,
+    album: &str,
     rec_mbid: &str,
     release_mbid: &str,
 ) -> Result<bool, String> {
     let mut tagged = lofty::read_from_path(path).map_err(|e| e.to_string())?;
     let mut tag = tagged.primary_tag().ok_or("no tag block")?.to_owned();
     let mut changed = false;
-    if tag.title().map(|c| c.trim().is_empty()).unwrap_or(true) && !title.is_empty() {
+    // Placeholder-aware: "Unknown Artist" / "Unknown (9)" / "[Unknown Album]"
+    // count as missing — MusicBrainz is the authority once it matched. Real
+    // values are never clobbered (precise checks; `contains("unknown")` would
+    // eat "Unknown Pleasures").
+    if tag.title().map(|c| is_placeholder_title(&c)).unwrap_or(true)
+        && !title.is_empty()
+        && !is_placeholder_title(title)
+    {
         tag.set_title(title.to_string());
         changed = true;
     }
-    if tag.artist().map(|c| c.trim().is_empty()).unwrap_or(true) && !artist.is_empty() {
+    if tag.artist().map(|c| is_unknown_artist(&c)).unwrap_or(true)
+        && !artist.is_empty()
+        && !is_unknown_artist(artist)
+    {
         tag.set_artist(artist.to_string());
+        changed = true;
+    }
+    let cur_album = tag
+        .get_string(&ItemKey::AlbumTitle)
+        .unwrap_or("")
+        .to_string();
+    if is_placeholder_album(&cur_album) && !album.is_empty() && !is_placeholder_album(album) {
+        let _ = tag.insert_text(ItemKey::AlbumTitle, album.to_string());
         changed = true;
     }
     let rec = tag.get_string(&ItemKey::MusicBrainzRecordingId).unwrap_or("");
@@ -601,6 +620,45 @@ pub fn is_unknown_artist(artist: &str) -> bool {
         || a == "various"
 }
 
+/// True when a lowercased, wrapper-stripped value is the placeholder word
+/// "unknown" alone or as a label — "unknown", "unknown album", "unknown (9)".
+/// Real names that merely START with the word ("Unknown Pleasures", "Unknown
+/// Legend", "Unknown Song (take 1)") return false: `is_unknown_artist`'s
+/// `contains("unknown")` would eat them, so albums/titles need this precise
+/// check instead.
+fn placeholder_after_unknown(a: &str) -> bool {
+    let Some(rest) = a.strip_prefix("unknown") else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    rest.is_empty()
+        || rest.starts_with('(')
+        || rest.starts_with(|c: char| c.is_ascii_digit())
+        || rest == "album"
+        || rest.starts_with("album ")
+        || rest.starts_with("album(")
+}
+
+/// Album titles that are placeholder junk rather than real names: empty,
+/// "????", bare "Unknown", "[Unknown Album]", "Unknown (9)"-style labels.
+/// Never matches a real album that happens to contain the word.
+pub fn is_placeholder_album(album: &str) -> bool {
+    let a = trim_tag_wrappers(album).to_ascii_lowercase();
+    a.is_empty()
+        || a.chars().all(|c| c == '?' || c.is_whitespace())
+        || placeholder_after_unknown(&a)
+}
+
+/// Track titles that are placeholder junk: empty, "????", bare "Unknown",
+/// counter forms like "Unknown (9)". Real titles that start with the word
+/// ("Unknown Pleasures", "Unknown Caller") are NOT placeholders.
+pub fn is_placeholder_title(title: &str) -> bool {
+    let a = trim_tag_wrappers(title).to_ascii_lowercase();
+    a.is_empty()
+        || a.chars().all(|c| c == '?' || c.is_whitespace())
+        || placeholder_after_unknown(&a)
+}
+
 /// Decide which sidecar match may replace a placeholder artist tag.
 /// Returns the winning artist when `current` is a placeholder and some match
 /// is confident (>= min_confidence) and itself a real artist name.
@@ -653,6 +711,30 @@ pub fn fill_placeholder_album_artist(path: &Path, album_artist: &str) -> Result<
         return Ok(false);
     }
     let _ = tag.insert_text(ItemKey::AlbumArtist, new.to_string());
+    let _ = tagged.insert_tag(tag);
+    save_tagged_atomic(&tagged, path)?;
+    Ok(true)
+}
+
+/// Replace a placeholder album tag ("[Unknown Album]", "Unknown", "????")
+/// with the resolved name. A real album name is never clobbered. This is the
+/// ONLY album-tag writer in the plugin — the gap that let `[Unknown Album]`
+/// survive every pipeline pass.
+pub fn fill_placeholder_album(path: &Path, album: &str) -> Result<bool, String> {
+    let new = album.trim();
+    if new.is_empty() || is_placeholder_album(new) {
+        return Ok(false);
+    }
+    let mut tagged = lofty::read_from_path(path).map_err(|e| e.to_string())?;
+    let mut tag = tagged.primary_tag().ok_or("no tag block")?.to_owned();
+    let cur = tag
+        .get_string(&ItemKey::AlbumTitle)
+        .unwrap_or("")
+        .to_string();
+    if !is_placeholder_album(&cur) {
+        return Ok(false);
+    }
+    let _ = tag.insert_text(ItemKey::AlbumTitle, new.to_string());
     let _ = tagged.insert_tag(tag);
     save_tagged_atomic(&tagged, path)?;
     Ok(true)
@@ -742,6 +824,41 @@ mod unknown_artist_tests {
         assert!(!is_unknown_artist("KISS (remastered)"));
         assert!(!is_unknown_artist("?dios"));
         assert!(!is_unknown_artist("Unknowingly"));
+    }
+
+    #[test]
+    fn placeholder_album_and_title_are_precise() {
+        use super::{is_placeholder_album, is_placeholder_title};
+        // Placeholder forms — all must match (album AND title).
+        for s in [
+            "",
+            "   ",
+            "????",
+            "[Unknown Album]",
+            "Unknown",
+            "unknown album",
+            "Unknown (9)",
+            "Unknown (8)",
+            "Unknown Album (Deluxe)",
+        ] {
+            assert!(is_placeholder_album(s), "album {s:?}");
+            assert!(is_placeholder_title(s), "title {s:?}");
+        }
+        // Real names that merely contain/start with "unknown" must SURVIVE —
+        // the artist heuristic (`contains`) would eat these.
+        for s in [
+            "Unknown Pleasures",
+            "Unknown Legend",
+            "Unknown Caller",
+            "Unknown Song (take 1) (Zabriskie Point)",
+            "Unknown Dreams",
+        ] {
+            assert!(!is_placeholder_album(s), "album {s:?}");
+            assert!(!is_placeholder_title(s), "title {s:?}");
+        }
+        for s in ["Brandy", "1989", "The Wall"] {
+            assert!(!is_placeholder_album(s), "album {s:?}");
+        }
     }
 
     #[test]

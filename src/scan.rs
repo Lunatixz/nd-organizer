@@ -1123,43 +1123,68 @@ pub fn verify_step(
             .map(|(rel, _)| rel.clone())
             .collect();
         if !flagged.is_empty() {
-            // Mark the KV entries too, so the next recompute drops them from
-            // the stored list instead of re-adding them every pass.
-            let keys: Vec<String> = flagged.iter().map(|rel| file_key(library_id, rel)).collect();
+            let key_to_rel: std::collections::HashMap<String, String> = flagged
+                .iter()
+                .map(|rel| (file_key(library_id, rel), rel.clone()))
+                .collect();
+            let keys: Vec<String> = key_to_rel.keys().cloned().collect();
+            let mut drop_flagged: Vec<String> = Vec::new();
             if let Ok(entries) = crate::store::kv().get_many(keys) {
                 for (k, v) in entries {
+                    let rel = key_to_rel.get(&k).cloned().unwrap_or_default();
+                    let t = serde_json::from_slice::<Value>(&v)
+                        .ok()
+                        .and_then(|val| {
+                            val.get("tags")
+                                .filter(|tags| !tags.is_null())
+                                .and_then(|tags| serde_json::from_value::<TrackTags>(tags.clone()).ok())
+                        });
+                    // forceRefingerprintUnknownArtist beats the flag: a
+                    // placeholder artist with no MBID must stay in the list
+                    // (the flag may predate the toggle — dropping it would
+                    // churn the list every pass without ever fingerprinting).
+                    if crate::organizer::force_unknown_artist(cfg, t.as_ref()) {
+                        continue;
+                    }
+                    // Mark the KV entries too, so the next recompute drops
+                    // them from the stored list instead of re-adding them.
                     if let Ok(mut val) = serde_json::from_slice::<Value>(&v) {
                         if let Some(t) = val.get_mut("tags").and_then(|t| t.as_object_mut()) {
                             t.insert("_acoustid_checked".into(), Value::Bool(true));
                         }
                         let _ = crate::store::kv().set(&k, val.to_string().into_bytes());
                     }
+                    drop_flagged.push(rel);
                 }
             }
-            unverified.retain(|(rel, _)| !flagged.contains(rel));
-            if unverified.is_empty() {
-                // Everything left was flag-gated — same completion as an empty
-                // list: the verify phase is done for this library.
-                let _ = crate::store::kv().delete(&unverified_key);
-                let _ = crate::store::kv().delete(&verify_cursor_key);
-                let _ = crate::store::kv().set(&format!("scan.donev2.{library_id}"), b"1".to_vec());
-                crate::wasm::enqueue_group_task(library_id)?;
-                post_scan_status(cfg, library_id, 0, "verification complete");
-                return Ok((ScanOutcome::Done, 0, "empty"));
+            if !drop_flagged.is_empty() {
+                unverified.retain(|(rel, _)| !drop_flagged.contains(rel));
+                if unverified.is_empty() {
+                    // Everything left was flag-gated — same completion as an empty
+                    // list: the verify phase is done for this library.
+                    let _ = crate::store::kv().delete(&unverified_key);
+                    let _ = crate::store::kv().delete(&verify_cursor_key);
+                    let _ = crate::store::kv().set(&format!("scan.donev2.{library_id}"), b"1".to_vec());
+                    crate::wasm::enqueue_group_task(library_id)?;
+                    post_scan_status(cfg, library_id, 0, "verification complete");
+                    return Ok((ScanOutcome::Done, 0, "empty"));
+                }
+                // Persist the shrunk list so completion/recompute agree, then
+                // refill the window from it (flagged files are gone).
+                let _ = crate::store::kv().set(&unverified_key, serde_json::to_vec(&unverified).unwrap_or_default());
+                files_to_send = unverified
+                    .iter()
+                    .skip(safe_cursor.min(unverified.len()))
+                    .take(max_per_task)
+                    .cloned()
+                    .collect();
+                crate::wasm::log_info(&format!(
+                    "verify_step: {} flagged file(s) dropped from the send window (ND_ACOUSTID_CHECKED)",
+                    drop_flagged.len()
+                ));
             }
-            // Persist the shrunk list so completion/recompute agree, then
-            // refill the window from it (flagged files are gone).
-            let _ = crate::store::kv().set(&unverified_key, serde_json::to_vec(&unverified).unwrap_or_default());
-            files_to_send = unverified
-                .iter()
-                .skip(safe_cursor.min(unverified.len()))
-                .take(max_per_task)
-                .cloned()
-                .collect();
-            crate::wasm::log_info(&format!(
-                "verify_step: {} flagged file(s) dropped from the send window (ND_ACOUSTID_CHECKED)",
-                flagged.len()
-            ));
+            // Force-refingerprint candidates that carried the flag stay in
+            // files_to_send — they go to the sidecar this round.
         }
     }
     let total_batches = (files_to_send.len() + batch_size - 1) / batch_size;
@@ -1392,19 +1417,103 @@ fn _complete_verify_job(
     });
 
     // Remove files the sidecar actually processed (path-based — results can
-    // fail per file, so a positional skip would drop the wrong entries).
-    let remaining: Vec<(String, i64)> = unverified
-        .iter()
-        .filter(|(r, _)| !done.iter().any(|d| d == r))
-        .cloned()
-        .collect();
+    // fail per file, so a positional skip would drop the wrong entries) and
+    // REPAIR rejected entries instead of retrying them with the same stale
+    // state forever:
+    //  - transient failures (mtime mismatch / file not found): a tag write
+    //    moves the file's mtime after the list froze it — refresh to disk
+    //    truth so the next round fingerprints (audio unchanged; one-time
+    //    idempotency-cache miss). A file that vanished was moved/deleted —
+    //    drop it, the walk re-indexes it at its new path. (The frozen-mtime
+    //    loop hard-stuck library 1 at 45 files for weeks: group defers while
+    //    the list is non-empty, so nothing after verify could run.)
+    //  - hard failures: bounded retries — an unfingerprintable file must not
+    //    pin the list (and with it group/plan/move) forever.
+    let root = lib_root(library_id)?;
+    let mut failed: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    if let Some(obj) = result.get("results").and_then(|r| r.as_object()) {
+        for entry in obj.values() {
+            if entry.get("ok").and_then(|o| o.as_bool()) == Some(true) {
+                continue;
+            }
+            let Some(p) = entry
+                .get("path")
+                .and_then(|p| p.as_str())
+                .filter(|p| !p.is_empty())
+            else {
+                continue;
+            };
+            let transient = entry.get("transient").and_then(|t| t.as_bool()).unwrap_or(false);
+            failed.insert(sidecar_result_rel(library_id, p), transient);
+        }
+    }
+    let failcount_key = format!("verify.failcount.{library_id}");
+    let mut failcounts: std::collections::HashMap<String, u32> = crate::store::kv()
+        .get(&failcount_key)
+        .ok()
+        .flatten()
+        .and_then(|v| serde_json::from_slice(&v).ok())
+        .unwrap_or_default();
+    let mut remaining: Vec<(String, i64)> = Vec::new();
+    for (rel, mtime) in unverified {
+        if done.iter().any(|d| d == rel) {
+            failcounts.remove(rel);
+            continue;
+        }
+        match failed.get(rel) {
+            // Transient (mtime mismatch / not found): refresh to disk truth
+            // when the file exists, drop it when it's gone. Bounded anyway —
+            // a file the sidecar can't see (mount drift) would otherwise
+            // refresh-and-retry within the run forever and pin `group`.
+            Some(true) => {
+                let abs = root.join(rel);
+                if std::fs::metadata(&abs).is_ok() {
+                    let n = failcounts.entry(rel.clone()).or_insert(0);
+                    *n += 1;
+                    if *n >= 10 {
+                        crate::wasm::log_warn(&format!(
+                            "verify: dropping {rel} after {n} transient failures — re-index retries next run"
+                        ));
+                        failcounts.remove(rel);
+                    } else {
+                        remaining.push((rel.clone(), file_mtime(&abs)));
+                    }
+                } else {
+                    crate::wasm::log_info(&format!(
+                        "verify: dropping {rel} — file gone (moved/deleted), re-index picks it up"
+                    ));
+                    failcounts.remove(rel);
+                }
+            }
+            Some(false) => {
+                let n = failcounts.entry(rel.clone()).or_insert(0);
+                *n += 1;
+                if *n >= 5 {
+                    crate::wasm::log_warn(&format!(
+                        "verify: giving up on {rel} after {n} hard failures — leaving it for a later pass"
+                    ));
+                    failcounts.remove(rel);
+                } else {
+                    remaining.push((rel.clone(), *mtime));
+                }
+            }
+            // No result for this file (job expired mid-run) — retry as-is.
+            None => remaining.push((rel.clone(), *mtime)),
+        }
+    }
+    if failcounts.is_empty() {
+        let _ = crate::store::kv().delete(&failcount_key);
+    } else if let Ok(v) = serde_json::to_vec(&failcounts) {
+        let _ = crate::store::kv().set(&failcount_key, v);
+    }
     if remaining.is_empty() {
         let _ = crate::store::kv().delete(unverified_key);
         // Completion ends the verify run — a stale cursor here would poison
         // the next run (skip() past the end of the recomputed list).
         let _ = crate::store::kv().delete(&format!("verify_cursor.{}", library_id));
     } else {
-        // Keep mtimes — the sidecar validates them before fingerprinting.
+        // Remaining carries the refreshed mtimes built above — the sidecar
+        // validates them before fingerprinting, so stale ones would loop.
         let _ = crate::store::kv().set(unverified_key, serde_json::to_vec(&remaining).unwrap_or_default());
         // Reset cursor since the list was truncated — next send starts from the beginning.
         let _ = crate::store::kv().delete(&format!("verify_cursor.{}", library_id));
@@ -3327,6 +3436,47 @@ pub fn plan_enrich_step(
                     }));
                 }
             }
+            // Album tag: the plugin never wrote album at all — fill placeholder
+            // forms ("[Unknown Album]", "Unknown", ????) from album_artist or
+            // folder truth. Per-file resolve: a group's files may each carry
+            // their own comp name (the Various Artists/Singles corpus).
+            if cfg.mode == Mode::Apply && !past(enrich_start, task_budget) {
+                for (rel, t) in &files {
+                    if past(enrich_start, task_budget) {
+                        break;
+                    }
+                    if !crate::tags::is_placeholder_album(&t.album) {
+                        continue;
+                    }
+                    if !crate::wasm::should_write_tags(cfg, t.album_artist.as_str()) {
+                        continue;
+                    }
+                    let abs = abs_of(rel);
+                    let folder = abs
+                        .parent()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let Some(resolved) = crate::organizer::resolve_placeholder_album(t, &folder)
+                    else {
+                        continue;
+                    };
+                    match crate::tags::fill_placeholder_album(&abs, &resolved) {
+                        Ok(true) => {
+                            crate::wasm::log_info(&format!(
+                                "album: filled '{resolved}' -> {rel}"
+                            ));
+                            actions.push(json!({
+                                "ts": crate::state::now_ts(),
+                                "text": format!("album: filled '{resolved}'"),
+                            }));
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            crate::wasm::log_warn(&format!("album fill {rel}: {e}"))
+                        }
+                    }
+                }
+            }
             // Instrumental + acoustic verification via the sidecar's async
             // job API: collect the unchecked files, hand the sidecar one
             // batch, and let essentia_poll_jobs apply the verdicts (this
@@ -3980,6 +4130,34 @@ pub fn meta_refresh_step(cfg: &Config, library_id: i32) -> Result<String, String
                 }
             }
 
+            // Album tag: fill placeholder forms from album_artist/folder truth
+            // (the plugin had no album writer at all — "[Unknown Album]"
+            // survived every pass, on every library).
+            if !past(start, budget)
+                && crate::tags::is_placeholder_album(&cur.album)
+                && crate::wasm::should_write_tags(cfg, &cur.album_artist)
+            {
+                let folder = abs
+                    .parent()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if let Some(resolved) = crate::organizer::resolve_placeholder_album(cur, &folder)
+                {
+                    match crate::tags::fill_placeholder_album(&abs, &resolved) {
+                        Ok(true) => {
+                            crate::wasm::log_info(&format!(
+                                "album: filled '{resolved}' -> {rel}"
+                            ));
+                            changed = true;
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            crate::wasm::log_warn(&format!("album fill {rel}: {e}"))
+                        }
+                    }
+                }
+            }
+
             // Instrumental + acoustic verification: collect instead of
             // checking inline — multi-second analysis burned the chunk's
             // budget here and timed out before any verdict came back. The
@@ -4075,7 +4253,10 @@ fn autotag_album(
             .and_then(|n| tracks.iter().find(|t| t.number == Some(n) || t.position == Some(n)))
             .or_else(|| tracks.first());
         let Some(mbt) = mbt else { continue };
-        if ft.title.trim().is_empty() || ft.mbid_recording.trim().is_empty() {
+        // Placeholder titles ("Unknown (9)") count as missing too — MB is the
+        // authority once it matched (the old empty-only gate skipped every
+        // non-empty placeholder forever).
+        if crate::tags::is_placeholder_title(&ft.title) || ft.mbid_recording.trim().is_empty() {
             if dry {
                 tagged += 1;
             } else {
@@ -4084,6 +4265,7 @@ fn autotag_album(
                     abs,
                     &mbt.title,
                     &mbt.artist,
+                    &rel.title,
                     &mbt.recording_mbid,
                     &rel.release_mbid,
                 ) {

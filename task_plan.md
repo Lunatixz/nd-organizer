@@ -1,0 +1,83 @@
+# Task Plan — Three Truths + Docs
+
+## Goal
+Make three realities hold in the live nd-organizer deployment, and keep user-facing docs current:
+
+1. **No "Unknown" media** — artist/album/album_artist/title never ship as Unknown/empty; resolved by fingerprint, folder name, tags — by any means.
+2. **`/unsorted` fully drained** — every file matched, enriched, moved to `/music`, then the unsorted folder cleaned.
+3. **Full instrumental/acoustic coverage** — all files checked, filename+tag labels added/removed as needed, processed-state tracked persistently in file tags. PLUS new persistent in-file tags **`ND_HOLIDAY`** and **`ND_CLASSICAL`** (separate categories, user-confirmed) feeding a new settings checkbox that filters holiday & classical from proxy returns under the existing filter rules.
+4. **Docs** — README/markdowns kept updated: feature list, what settings do, how to set up, how the pipeline works — all user-facing info current.
+
+## Key Decisions
+| # | Decision | Source |
+|---|----------|--------|
+| D0 | **Placement freedom + reuse-first**: work does NOT have to run in the essentia sidecar — choose the right home (plugin Rust modules, acoustid/webhook/proxy sidecars) and ALWAYS check for existing code/functions before writing new ones | user, explicit |
+| D1 | Two separate tags `ND_HOLIDAY` + `ND_CLASSICAL` (not one combined tag) | user, explicit |
+| D2 | Tags persistent in-file (same mechanism as ND_INSTRUMENTAL_CHECKED) | user, explicit |
+| D3 | Filtering happens in the existing proxy, gated by a new settings checkbox, following existing filter rules (per-list toggles) | user, explicit |
+| D4 | Async essentia job API (batch submit + poll chain) for instrumental/acoustic — already built/deployed (commit d7832b3) | prior session |
+| D5 | Sidecar code pushed via Portainer REST API (no MCP exists in session) | this session |
+
+## Phases
+
+### Phase 1 — Audit & code mapping — **complete** ✅
+- [x] DB audit: libraries, Unknown counts, per-library totals
+- [x] Refined Unknown audit (282 real: lib1=55, lib2=227; holiday corpus = `[Unknown Album]` corpus)
+- [x] Genre distribution (classical ≈1,888 genre-tagged; holiday ≈376 genre-tagged → title-keyword derivation required)
+- [x] Explore: proxy filter + settings push (findings.md — push-based ID filter design confirmed)
+- [x] Explore: pipeline order, verify/skipUnverified, Unknown chain, drain mechanics (findings.md — D1 root-caused LIVE)
+- [x] Explore: rating system (findings.md R1-R14)
+- [x] D1 root cause proven with disk mtimes (stale frozen list mtimes vs tag-write-moved mtimes)
+
+### Phase 2 — Truth 1: Unknown → 0
+- [ ] Close resolution-chain gaps (fingerprint → folder → filename → NFO fallbacks)
+- [ ] Handle unverifiable files so they still get real metadata (no skip-to-nowhere)
+- [ ] Audit query → 0 unknowns after pipeline pass; regression guard
+
+### Phase 3 — Truth 2: drain /unsorted
+- [ ] Ensure unverified/unmatchable files cannot strand in /unsorted (depends on Phase 2)
+- [ ] Confirm move + enrich coverage for all 30,818 lib2 files
+- [ ] Post-drain cleanup: empty dirs inside /unsorted removed; verify folder empty of audio
+
+### Phase 4 — Truth 3a: instrumental/acoustic full coverage
+- [ ] Verify every file gets checked (watch gates: Lidarr should_write_tags, empty titles)
+- [ ] Filename sync: title tag changes reach filenames (verify plan/move ordering; add rename if needed)
+
+### Phase 5 — Truth 3b: ND_HOLIDAY + ND_CLASSICAL + proxy filter
+- [ ] Tag constants + write/read plumbing (mirror ND_* flag mechanism)
+- [ ] Classification logic: genre + title/keyword + folder derivation
+- [ ] New config checkbox (manifest schema + uiSchema + Rust config)
+- [ ] Proxy: consume the classification under existing filter rules
+- [ ] Settings push payload extended (if that is the existing mechanism)
+
+### Phase 5b — Lidarr request cycle (user-confirmed 2026-12-09)
+The full loop must close: **incomplete album (meeting user settings) → add to Lidarr → Lidarr downloads → lands in `/unsorted` → nd-organizer processes it into `/music`.**
+- **Lidarr-side path config is DONE by the user** (downloads save to unsorted — do NOT touch Lidarr paths/rootfolders).
+- [x] Audit existing lidarr.rs: find_album/lookup, incomplete_monitored (threshold: missing>half && local>=half), artist_tracked (10min cache), force_search (AlbumSearch command), refresh_artist. **No AddAlbum function exists — that's the gap.**
+- [ ] Plugin-side: detect incomplete album meeting settings during processing → `POST /api/v1/album` (addOptions monitor+searchForMissingAlbum) when album not yet in Lidarr (artist must exist there; gated by lidarrMode + new/existing setting)
+- [ ] Verify the download→unsorted→process loop end-to-end with user's Lidarr config
+- [ ] Docs: explain the cycle + Lidarr settings
+
+### Phase 6 — Docs & markdowns
+- [ ] README feature list: async job API, ND_HOLIDAY/ND_CLASSICAL, new checkbox
+- [ ] Settings reference: every new/changed setting explained
+- [ ] Setup guide: end-to-end (sidecars, plugin, verification, drain, filtering)
+- [ ] "What is happening" section: pipeline stages explained for users
+- [ ] Flag table (ND_* tags) extended
+
+### Phase 7 — Gates, deploy, live verify, commit
+- [ ] cargo test / clippy -D warnings / wasm build / py_compile
+- [ ] Push sidecars (push_sidecar.py --check), build.ps1 -Install, enable plugin
+- [ ] Live-verify: unknowns=0 trajectory, unsorted drains, ND_* tags appearing, proxy filters
+- [ ] Commit
+
+## Next Step
+Collect both explore-subagent reports → write gap list into findings.md → start Phase 2.
+
+## Errors Encountered
+| Error | Attempt | Resolution |
+|-------|---------|------------|
+| sqlite `no such column: t.value` | 1 | tag table uses tag_name/tag_value — requery |
+| Portainer `POST /api/exec/{id}/start` 404 | 1 | real route is `/api/endpoints/{id}/docker/exec/{execId}/start` |
+| push_sidecar.py 404 on container inspect | 1 | used repo key instead of container name (nd-organizer-*) |
+| push_sidecar.py false STALE for 4 sidecars | 1 | CRLF vs LF — compare newline-normalized content |
