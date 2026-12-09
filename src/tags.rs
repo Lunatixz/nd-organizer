@@ -765,6 +765,10 @@ pub const FLAG_INSTRUMENTAL: &str = "ND_INSTRUMENTAL_CHECKED";
 pub const FLAG_ACOUSTIC: &str = "ND_ACOUSTIC_CHECKED";
 pub const FLAG_ESSENTIA: &str = "ND_ESSENTIA_CHECKED";
 pub const FLAG_REPLAYGAIN: &str = "ND_REPLAYGAIN_CHECKED";
+// Category tags (presence = the file IS that category; absence = not (yet)
+// classified — re-evaluated every pass so a later genre fill still lands).
+pub const FLAG_HOLIDAY: &str = "ND_HOLIDAY";
+pub const FLAG_CLASSICAL: &str = "ND_CLASSICAL";
 
 /// True when the file already carries a check flag (freeform custom field,
 /// e.g. ND_INSTRUMENTAL_CHECKED) written after a successful evaluation.

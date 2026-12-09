@@ -86,6 +86,12 @@ COVERAGE = {
     "albums": False,     # album track lists, folder listings
     "search": False,     # search results
 }
+# Holiday & classical drop set (pushed by the plugin while the
+# filterHolidayClassical checkbox is on): lowercased titles of files carrying
+# the ND_HOLIDAY / ND_CLASSICAL tags. One checkbox drives both lists; drops
+# follow the same per-list COVERAGE groups as the keyword filter.
+HC_FILTER_ENABLED = False
+HC_TITLES = set()
 
 STARTED = time.time()
 REQUESTS = 0
@@ -217,20 +223,23 @@ def coverage_group(path):
     return "suggested"
 
 
-def filter_json(obj, own_key=None, kw_on=True):
-    """Drop filler-keyword + skip-heavy song entries from media responses and
-    reorder song lists inside auto-queue containers.
+def filter_json(obj, own_key=None, kw_on=True, hc_on=False):
+    """Drop filler-keyword + skip-heavy + holiday/classical song entries from
+    media responses and reorder song lists inside auto-queue containers.
 
     kw_on is the effective keyword decision for THIS request: the master
     switch AND the coverage group the path belongs to (see coverage_group).
-    With kw_on the song/entry/child lists are filtered wherever they appear;
-    with it off the list is returned whole (albums/folders, search - unless the
-    user enabled those checkboxes). Reordering by weight stays limited to
+    hc_on is the same effective decision for the holiday/classical category
+    filter (independent master toggle, same per-list coverage). With kw_on
+    the song/entry/child lists are filtered wherever they appear; with it off
+    the list is returned whole (albums/folders, search - unless the user
+    enabled those checkboxes). Reordering by weight stays limited to
     auto-queue containers so album track order is preserved.
     """
     if isinstance(obj, dict):
-        new = {k: filter_json(v, k, kw_on) for k, v in obj.items()}
+        new = {k: filter_json(v, k, kw_on, hc_on) for k, v in obj.items()}
         drop_keyword = kw_on and KEYWORD_FILTER_ENABLED
+        drop_category = hc_on and HC_FILTER_ENABLED
         # --- song/entry/child list containers (standard Subsonic) ---
         for ck in ("song", "entry", "child"):
             lst = new.get(ck)
@@ -247,6 +256,11 @@ def filter_json(obj, own_key=None, kw_on=True):
                         _record_drop(it, "excluded")
                         continue
                 elif drop_keyword and is_filler(it.get("title", ""), it.get("genre", "")):
+                    _record_drop(it, "keyword")
+                    continue
+                elif drop_category and it.get("title", "").strip().lower() in HC_TITLES:
+                    # "keyword" reason reused — same drop accounting, no new
+                    # counter shape for the dashboard to learn.
                     _record_drop(it, "keyword")
                     continue
                 kept.append(it)
@@ -277,6 +291,9 @@ def filter_json(obj, own_key=None, kw_on=True):
                 if drop_keyword and is_filler(entry.get("title", ""), entry.get("genre", "")):
                     _record_drop(entry, "keyword")
                     continue
+                if drop_category and entry.get("title", "").strip().lower() in HC_TITLES:
+                    _record_drop(entry, "keyword")
+                    continue
                 kept.append(item)
             # Reorder by weight * similarity so best tracks surface first.
             def _match_sort(m):
@@ -287,7 +304,7 @@ def filter_json(obj, own_key=None, kw_on=True):
             new[mk] = kept
         return new
     if isinstance(obj, list):
-        return [filter_json(it, None, kw_on) for it in obj]
+        return [filter_json(it, None, kw_on, hc_on) for it in obj]
     return obj
 
 
@@ -366,6 +383,8 @@ class Handler(BaseHTTPRequestHandler):
                 "excluded": len(EXCLUDED),
                 "weights": len(WEIGHTS),
                 "keywordFilter": KEYWORD_FILTER_ENABLED,
+                "holidayClassicalFilter": HC_FILTER_ENABLED,
+                "holidayClassicalTitles": len(HC_TITLES),
                 "coverage": dict(COVERAGE),
                 "skipMode": SKIP_MODE,
                 "streams": list(STREAMS),
@@ -419,7 +438,8 @@ class Handler(BaseHTTPRequestHandler):
                 before = _count_songs(obj)
                 group = coverage_group(path)
                 kw_on = KEYWORD_FILTER_ENABLED and COVERAGE.get(group, True)
-                obj = filter_json(obj, None, kw_on)
+                hc_on = HC_FILTER_ENABLED and COVERAGE.get(group, True)
+                obj = filter_json(obj, None, kw_on, hc_on)
                 after = _count_songs(obj)
                 if before != after:
                     log.info("filtered %s %s: removed %d of %d songs", method, path, before - after, before)
@@ -461,7 +481,7 @@ class Handler(BaseHTTPRequestHandler):
         self._handle("DELETE")
 
     def _publish_filters(self):
-        global EXCLUDED, WEIGHTS, KEYWORDS, KEYWORD_FILTER_ENABLED, SKIP_MODE, LAST_PUBLISH_TS
+        global EXCLUDED, WEIGHTS, KEYWORDS, KEYWORD_FILTER_ENABLED, SKIP_MODE, LAST_PUBLISH_TS, HC_FILTER_ENABLED, HC_TITLES
         LAST_PUBLISH_TS = time.time()
         try:
             length = int(self.headers.get("Content-Length", 0))
@@ -486,6 +506,17 @@ class Handler(BaseHTTPRequestHandler):
                     KEYWORDS = pushed
             if "keywordFilter" in body:
                 KEYWORD_FILTER_ENABLED = bool(body["keywordFilter"])
+            # Holiday & classical: the plugin pushes its classified title
+            # registries only while the checkbox is on (empty otherwise —
+            # which clears the set here, turning the filter off either way).
+            if "filterHolidayClassical" in body:
+                HC_FILTER_ENABLED = bool(body["filterHolidayClassical"])
+            titles = set()
+            for key in ("holidayTitles", "classicalTitles"):
+                arr = body.get(key)
+                if isinstance(arr, list):
+                    titles.update(str(t).strip().lower() for t in arr if str(t).strip())
+            HC_TITLES = titles
             # Partial update: only the groups the payload names; the rest keep
             # their current (startup-default) value. Older plugins that don't
             # push coverage leave everything as-is.
@@ -498,16 +529,18 @@ class Handler(BaseHTTPRequestHandler):
             if isinstance(mode, str) and mode in ("none", "exclude", "third", "lessThanHalf", "half"):
                 SKIP_MODE = mode
             log.info(
-                "filter set updated: %d skip-heavy IDs, %d weights, %d keywords, keywordFilter=%s, coverage=%s, skipMode=%s",
+                "filter set updated: %d skip-heavy IDs, %d weights, %d keywords, %d holiday/classical titles (hc=%s), keywordFilter=%s, coverage=%s, skipMode=%s",
                 len(EXCLUDED),
                 len(WEIGHTS),
                 len(KEYWORDS),
+                len(HC_TITLES),
+                HC_FILTER_ENABLED,
                 KEYWORD_FILTER_ENABLED,
                 COVERAGE,
                 SKIP_MODE,
             )
             out = json.dumps(
-                {"ok": True, "excluded": len(EXCLUDED), "weights": len(WEIGHTS), "keywords": len(KEYWORDS), "coverage": COVERAGE, "skipMode": SKIP_MODE}
+                {"ok": True, "excluded": len(EXCLUDED), "weights": len(WEIGHTS), "keywords": len(KEYWORDS), "holidayClassical": len(HC_TITLES), "hcFilter": HC_FILTER_ENABLED, "coverage": COVERAGE, "skipMode": SKIP_MODE}
             ).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")

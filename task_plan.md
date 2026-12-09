@@ -42,11 +42,12 @@ Make three realities hold in the live nd-organizer deployment, and keep user-fac
 
 ### Phase 3 — Truth 2: drain /unsorted
 - [x] D1 verify give-up/mtime-repair — **deployed + confirmed live (group ran for lib1 after weeks)**
-- [ ] D3 plan.skipped (target collision) retry identically forever → needs re-plan/dedup handling
-- [ ] D4 all-kept group → cross-library move skipped (scan.rs:2600 gate)
+- [ ] D3 plan.skipped (target collision) — **re-scoped**: same-library collision = naming nuisance only; the DRAIN-relevant all-skipped case is covered by D4 (folder moves wholesale); optional `-2` suffix disambiguation remains
+- [x] D4 all-kept group cross-library move — **deployed (c958204)**: block opens when source/dest roots differ; apply_group_plan only runs when renames exist; also covers the all-skipped collision case
 - [x] D5 config audit (cleanup+prune ON, no excludes, maxAlbums 40000) — nothing to change
 - [x] D6 root never deleted by design — sub-dirs cleaned; root stays (library mount)
-- [ ] Post-drain verification: /unsorted = 0 audio files + empty dirs swept
+- [x] Deploy-hygiene lesson: **plugin reload clears the task queue** — a mid-cycle deploy dropped the15:55 stashed plan tasks (1260 groups); pipeline self-heals by re-grouping (fresh walk started17:53 post-deploy). Future deploys: prefer between cycles or expect re-group.
+- [ ] Post-drain verification: /unsorted = 0 audio files + empty dirs swept (watcher `watch_drain.ps1` running: plan_move + cross-library move + album fill milestones)
 
 ### Phase 4 — Truth 3a: instrumental/acoustic full coverage
 - [ ] Verify every file gets checked (watch gates: Lidarr should_write_tags, empty titles)

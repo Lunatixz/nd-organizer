@@ -23,11 +23,16 @@
 - Pipeline map → D1 root-caused + fixed; G1-G9 (Unknown), D2-D6 (drain), F1 (rename-on-write) queued as Phase 2/3/3a.
 - Ratings map → R1-R14; works-vs-gap split recorded; base-rating config question DEFERRED to Phase 4 (non-blocking).
 
-### Deployed this session (2 commits)
-1. `d7832b3` — async essentia job API (sidecar batch/job endpoints + plugin submit/poll/apply).
-2. `1556dff` — **D1** verify mtime-repair (LIVE-CONFIRMED: lib1 `kind=group` ran after weeks stuck) + **G1** first album-tag writer + **G3** force-refingerprint send-gate fix + **G4** placeholder-aware MB fill. Gates: 118 tests, clippy forced-clean, wasm. Deployed as .ndp `c4afb490…`, re-enabled.
-- Earlier deploy: .ndp `86f53c8d…` (D1 only).
+### Deployed this session (4 commits)
+1. `d7832b3` — async essentia job API (sidecar batch/job endpoints + plugin submit/poll/apply). **LIVE-PROVEN**: jobs j7-j16 queue→process→apply cycles in logs.
+2. `1556dff` — **D1** verify mtime-repair (LIVE-CONFIRMED: lib1 `kind=group` after weeks stuck) + **G1** first album-tag writer + **G3** force-refingerprint send-gate + **G4** placeholder-aware MB fill.
+3. `c958204` — **D4** cross-library move unhidden from moves-empty gate (perfectly-named albums now leave /unsorted) + essentia poll timeout5s→15s (GIL-starve fix for "unreachable x20").
+- Deploy shas: 86f53c8d (D1) → c4afb490 (batch1) → 4907d9a7 (D4). Each reload auto-disables → re-enabled via API; **each reload also clears the task queue** (dropped the15:55 plan stash once — pipeline re-groups itself).
+
+### DB incident (findings.md has full log)
+- navidrome.db SQLITE_CORRUPT_INDEX ×16 during scanner write storm15:30-17:24 → integrity_check ok, hot backup `/data/db-backups/navidrome-20261209-1745.db`, WAL287MB→0, recurrence watcher running.
 
 ### Live watchers
-- [ ] Essentia cycle watcher (6h) — first batch submit→apply after lib2 verify drains
-- [ ] D1 watcher DONE (group confirmed15:13:38Z)
+- `watch_drain.ps1` — fresh cycle (walk started17:53 post-deploy) reaching plan_move + cross-library move + album fill
+- `watch_db_corruption.ps1` — malformed-error recurrence (60min)
+- D1 watcher DONE ✓, essentia cycle watcher DONE ✓ (apply events proven)

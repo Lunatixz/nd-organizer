@@ -1224,6 +1224,16 @@ pub mod host_stats {
     /// per the configured mode (exclude/third/lessThanHalf/half). No files moved.
     /// Needs apply mode + filterUrl; runs when keyword filtering or skip-content
     /// limiting is enabled.
+    /// Read a title-registry KV key (ndcat.*) as a string vector.
+    fn registry_titles(key: &str) -> Vec<String> {
+        crate::store::kv()
+            .get(key)
+            .ok()
+            .flatten()
+            .and_then(|v| serde_json::from_slice(&v).ok())
+            .unwrap_or_default()
+    }
+
     pub fn publish_filters(cfg: &Config) -> Result<usize, String> {
         use std::collections::HashMap;
         // Always push filters — dry-run only affects organizer, not proxy.
@@ -1233,9 +1243,25 @@ pub mod host_stats {
         }
         let kw_on = cfg.keyword_filter_enabled;
         let mode = cfg.skip_content_mode;
-        if !kw_on && mode == SkipContentMode::None {
+        if !kw_on && mode == SkipContentMode::None && !cfg.filter_holiday_classical {
             return Ok(0);
         }
+        // Holiday/classical title sets from the classification registries —
+        // title-keyed so organizer moves never invalidate them. Pushed only
+        // while the checkbox is on (empty otherwise clears the proxy side).
+        let hc_on = cfg.filter_holiday_classical;
+        let (mut holiday_titles, mut classical_titles): (Vec<String>, Vec<String>) = if hc_on {
+            (
+                registry_titles("ndcat.holiday"),
+                registry_titles("ndcat.classical"),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        holiday_titles.sort_unstable();
+        holiday_titles.dedup();
+        classical_titles.sort_unstable();
+        classical_titles.dedup();
         let ratio = cfg.skip_heavy_ratio.clamp(0.0, 1.0);
         const MIN_SAMPLES: i64 = 3;
         let tw = std::time::Instant::now();
@@ -1270,6 +1296,9 @@ pub mod host_stats {
             "weights": weights,
             "keywords": keywords,
             "keywordFilter": kw_on,
+            "filterHolidayClassical": hc_on,
+            "holidayTitles": holiday_titles,
+            "classicalTitles": classical_titles,
             "coverage": {
                 "suggested": cfg.filter_suggested,
                 "playlists": cfg.filter_playlists,

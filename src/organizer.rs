@@ -477,6 +477,118 @@ pub fn resolve_placeholder_album(t: &crate::tags::TrackTags, folder: &str) -> Op
     Some(seg.to_string())
 }
 
+// ---- Music category classification (ND_HOLIDAY / ND_CLASSICAL) -------------
+// Genre tokens are authoritative; title/album keywords cover the untagged
+// inbox corpus (the Various Artists/Singles holiday collection has almost no
+// genre tags). Substring match on lowercased text — except "santa", which
+// needs word boundaries or every Santana track becomes "holiday".
+
+const HOLIDAY_GENRES: &[&str] = &[
+    "christmas",
+    "xmas",
+    "holiday",
+    "festive",
+    "yuletide",
+    "hanukkah",
+    "hannukah",
+    "kwanzaa",
+    "navidad",
+];
+
+/// Title/album phrases for untagged holiday music. Curated: bare "holiday"
+/// excluded (Green Day/Madonna), "noel" excluded (Noel Gallagher) — the
+/// specific phrases below carry the meaning safely.
+const HOLIDAY_TEXT: &[&str] = &[
+    "christmas",
+    "xmas",
+    "silent night",
+    "holy night",
+    "jingle",
+    "sleigh",
+    "rudolph",
+    "frosty",
+    "mistletoe",
+    "winter wonderland",
+    "feliz navidad",
+    "auld lang syne",
+    "deck the halls",
+    "drummer boy",
+    "o come",
+    "adeste fideles",
+    "let it snow",
+    "white christmas",
+    "silver bells",
+    "rockin around",
+    "happy xmas",
+    "happy holiday",
+    "baby it's cold",
+    "here comes santa",
+    "santa claus",
+    "krampus",
+    "yuletide",
+    "kwanzaa",
+    "hanukkah",
+    "hannukah",
+    "first noel",
+    "go tell it",
+    "wonderful christmas time",
+    "santa baby",
+];
+
+/// Whole-word "santa" (Santana must not match).
+fn has_word(text: &str, word: &str) -> bool {
+    let mut from = 0;
+    while let Some(pos) = text[from..].find(word) {
+        let start = from + pos;
+        let end = start + word.len();
+        let before_ok = start == 0
+            || !text[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric());
+        let after_ok =
+            end == text.len() || !text[end..].chars().next().is_some_and(|c| c.is_alphanumeric());
+        if before_ok && after_ok {
+            return true;
+        }
+        from = start + 1;
+    }
+    false
+}
+
+/// Holiday music? Genre tokens first, then title/album keywords, then the
+/// word-bounded "santa".
+pub fn is_holiday(t: &crate::tags::TrackTags) -> bool {
+    let g = t.genre.to_ascii_lowercase();
+    if HOLIDAY_GENRES.iter().any(|k| g.contains(k)) {
+        return true;
+    }
+    let text = format!(
+        "{} {} {}",
+        t.title.to_ascii_lowercase(),
+        t.album.to_ascii_lowercase(),
+        t.album_artist.to_ascii_lowercase()
+    );
+    HOLIDAY_TEXT.iter().any(|k| text.contains(k)) || has_word(&text, "santa")
+}
+
+const CLASSICAL_GENRES: &[&str] = &[
+    "classical",
+    "baroque",
+    "opera",
+    "orchestral",
+    "symphonic",
+    "chamber",
+];
+
+/// Classical music? Genre-only on purpose: title patterns ("Prelude",
+/// "Requiem", "Sonata") collide with rock repertoire — genre is the safe
+/// carrier (≈1,888 genre-tagged classical tracks in the live audit).
+pub fn is_classical(t: &crate::tags::TrackTags) -> bool {
+    let g = t.genre.to_ascii_lowercase();
+    CLASSICAL_GENRES.iter().any(|k| g.contains(k))
+}
+
 /// The force-refingerprint gate (used by verify recompute and the verify
 /// result writer): keep a track in the verify list despite the mbid /
 /// `_acoustid_checked` exemptions while its artist is a placeholder and no
@@ -2140,6 +2252,41 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use std::fs;
+
+    fn tags(genre: &str, title: &str, album: &str) -> crate::tags::TrackTags {
+        crate::tags::TrackTags {
+            genre: genre.into(),
+            title: title.into(),
+            album: album.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn holiday_and_classical_classification() {
+        // Genre-driven (authoritative).
+        assert!(is_holiday(&tags("Christmas Music", "Rudolph", "")));
+        assert!(is_holiday(&tags("Holiday", "Sleigh Ride", "")));
+        assert!(is_classical(&tags("Classical", "Symphony No. 5", "")));
+        assert!(is_classical(&tags("Opera", "Nessun Dorma", "")));
+        assert!(is_classical(&tags("Baroque", "Brandenburg Concerto", "")));
+        // Title/album-driven — the untagged inbox holiday corpus.
+        assert!(is_holiday(&tags("", "Last Christmas", "")));
+        assert!(is_holiday(&tags("", "Feliz Navidad", "")));
+        assert!(is_holiday(&tags("", "Insight", "Happy Holiday")));
+        assert!(is_holiday(&tags("", "O Come All Ye Faithful", "")));
+        assert!(is_holiday(&tags("", "Auld Lang Syne", "New Year's Eve")));
+        // Precision: bare "holiday" in a title is NOT enough (Green Day,
+        // Madonna); Santana must not match "santa"; rock never reads as
+        // classical from its title alone.
+        assert!(!is_holiday(&tags("Rock", "Holiday", "Road")));
+        assert!(!is_holiday(&tags("Latin", "Smooth", "Santana")));
+        // ...but "christmas" in the title is enough even without genre.
+        assert!(is_holiday(&tags("Rock", "Christmas Eve", "")));
+        assert!(!is_classical(&tags("Rock", "Bohemian Rhapsody", "")));
+        assert!(!is_classical(&tags("", "Symphony of Destruction", "")));
+        assert!(!is_classical(&tags("", "Prelude in C", "")));
+    }
 
     #[test]
     fn relabel_plan_repoints_moves_and_target() {

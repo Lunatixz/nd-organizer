@@ -313,6 +313,12 @@
           "default": false,
           "description": "Off by default: searches always return everything you searched for, including filler-keyword tracks."
         },
+        "filterHolidayClassical": {
+          "type": "boolean",
+          "title": "Holiday & classical",
+          "default": false,
+          "description": "Drop holiday and classical tracks from returns. The plugin classifies each file into the ND_HOLIDAY / ND_CLASSICAL tags (genre + title analysis) and the proxy drops matching titles from the request groups ticked above (same per-list coverage as the keyword filter). Off = no category filtering."
+        },
         "skipContentMode": {
           "type": "string",
           "title": "Limit skip-heavy content in queues",
@@ -2093,6 +2099,10 @@
                   }
                 }
               }
+            },
+            {
+              "type": "Control",
+              "scope": "#/properties/filterHolidayClassical"
             },
             {
               "type": "Control",

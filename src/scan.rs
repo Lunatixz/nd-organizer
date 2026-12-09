@@ -1254,6 +1254,57 @@ pub fn verify_step(
 }
 
 
+/// Persist music-category classification: the in-file ND_HOLIDAY/ND_CLASSICAL
+/// tag (travels with the file forever — presence = category) plus the title
+/// into the KV registry the filter push consumes. Files that don't match are
+/// simply not marked, so a later genre/title fill classifies them on the
+/// next pass. Returns the written flag names for logging.
+fn classify_music_category(abs: &Path, t: &TrackTags) -> Vec<&'static str> {
+    let checks = [
+        (
+            crate::tags::FLAG_HOLIDAY,
+            crate::organizer::is_holiday(t),
+            "ndcat.holiday",
+        ),
+        (
+            crate::tags::FLAG_CLASSICAL,
+            crate::organizer::is_classical(t),
+            "ndcat.classical",
+        ),
+    ];
+    let mut wrote = Vec::new();
+    for (flag, matched, registry) in checks {
+        if !matched || crate::tags::is_checked(abs, flag) {
+            continue;
+        }
+        if let Err(e) = crate::tags::mark_checked(abs, flag) {
+            crate::wasm::log_warn(&format!("{flag} mark {}: {e}", abs.display()));
+            continue;
+        }
+        // Registry of titles for the proxy push — title-keyed (not path) so
+        // organizer moves never invalidate it.
+        let title = t.title.trim();
+        if !title.is_empty() {
+            let kv = crate::store::kv();
+            let mut titles: Vec<String> = kv
+                .get(registry)
+                .ok()
+                .flatten()
+                .and_then(|v| serde_json::from_slice(&v).ok())
+                .unwrap_or_default();
+            if !titles.iter().any(|x| x == title) {
+                titles.push(title.to_string());
+                if let Ok(v) = serde_json::to_vec(&titles) {
+                    let _ = kv.set(registry, v);
+                }
+            }
+        }
+        crate::wasm::log_info(&format!("{flag}: {title}"));
+        wrote.push(flag);
+    }
+    wrote
+}
+
 /// Reverse of sidecar_path: strip the library's real path prefix (the path the
 /// sidecar returns) back to the relative form the KV index uses.
 fn sidecar_result_rel(library_id: i32, path: &str) -> String {
@@ -3490,6 +3541,22 @@ pub fn plan_enrich_step(
                     }
                 }
             }
+            // Music category tags (ND_HOLIDAY / ND_CLASSICAL): classify now,
+            // persist in-file + registry for the proxy filter push.
+            if cfg.mode == Mode::Apply && !past(enrich_start, task_budget) {
+                for (rel, t) in &files {
+                    if past(enrich_start, task_budget) {
+                        break;
+                    }
+                    let abs = abs_of(rel);
+                    for flag in classify_music_category(&abs, t) {
+                        actions.push(json!({
+                            "ts": crate::state::now_ts(),
+                            "text": format!("{flag}: {}", t.title),
+                        }));
+                    }
+                }
+            }
             // Instrumental + acoustic verification via the sidecar's async
             // job API: collect the unchecked files, hand the sidecar one
             // batch, and let essentia_poll_jobs apply the verdicts (this
@@ -4169,6 +4236,12 @@ pub fn meta_refresh_step(cfg: &Config, library_id: i32) -> Result<String, String
                         }
                     }
                 }
+            }
+
+            // Music category tags (ND_HOLIDAY / ND_CLASSICAL) for the proxy
+            // filter push — presence-only, re-evaluated every pass.
+            if !past(start, budget) {
+                let _ = classify_music_category(&abs, cur);
             }
 
             // Instrumental + acoustic verification: collect instead of

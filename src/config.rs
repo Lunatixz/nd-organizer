@@ -165,6 +165,11 @@ pub struct Config {
     pub filter_live: bool,
     pub filter_albums: bool,
     pub filter_search: bool,
+    /// Drop holiday & classical tracks (classified into the ND_HOLIDAY /
+    /// ND_CLASSICAL file tags) from the proxy returns — follows the same
+    /// per-list coverage checkboxes as the keyword filter, but is its own
+    /// master toggle.
+    pub filter_holiday_classical: bool,
     /// How much skip-heavy (low-star) content may appear in queued lists:
     /// none / exclude / third / lessThanHalf / half. The proxy enforces it.
     pub skip_content_mode: SkipContentMode,
@@ -471,6 +476,7 @@ impl Default for Config {
             filter_live: true,
             filter_albums: false,
             filter_search: false,
+            filter_holiday_classical: false,
             skip_content_mode: SkipContentMode::LessThanHalf,
             skip_heavy_ratio: 0.6,
             filter_url: "http://nd-organizer-proxy:4534".into(),
@@ -617,7 +623,7 @@ const CONFIG_KEYS: &[&str] = &[
     "playbackStatsEnabled", "statsPollMinutes", "topPicksCount",
     "skipThresholdPercent", "keywordFilterEnabled", "skipContentMode",
         "skipHeavyRatio", "filterUrl", "filterSuggested", "filterPlaylists",
-        "filterLive", "filterAlbums", "filterSearch",
+        "filterLive", "filterAlbums", "filterSearch", "filterHolidayClassical",
         "keywordFilterEnabled", "starTallyEnabled", "starHalfPlayPercent",
     "starFullPlayPercent", "starIgnorePercent", "starMinSamples",
     "lovedThresholdStars", "lastfmScrobble", "listenbrainzScrobble",
@@ -815,6 +821,7 @@ impl Config {
         c.filter_live = bool(map, "filterLive", c.filter_live);
         c.filter_albums = bool(map, "filterAlbums", c.filter_albums);
         c.filter_search = bool(map, "filterSearch", c.filter_search);
+        c.filter_holiday_classical = bool(map, "filterHolidayClassical", c.filter_holiday_classical);
         if let Some(v) = map.get("skipContentMode") {
             c.skip_content_mode = SkipContentMode::parse(v);
         }
