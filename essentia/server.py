@@ -17,6 +17,16 @@
 #       -> {"ok": true, "similarity": 0.85, "is_cover": true}
 #   POST /instrumental-check {"path": "/music/song.flac"}
 #       -> {"ok": true, "isInstrumental": true, "confidence": 0.85, "vocalRatio": 0.02}
+#   POST /instrumental-check/batch {"paths": ["/music/a.flac", "..."]}
+#       -> {"ok": true, "jobId": "j1-...", "total": 2}
+#       Queues a background job; a single worker thread runs instrumental/
+#       acoustic analysis per path (reusing ANALYSIS_CACHE) so the caller's
+#       request budget never covers multi-second audio analysis.
+#   GET  /instrumental-check/job?id=j1-...
+#       -> {"ok": true, "state": "queued|running|done", "done": 1, "total": 2,
+#           "results": [{"path": "...", "isInstrumental": false,
+#                        "confidence": 0.9, "vocalRatio": 0.42, ...}]}
+#       404 once the job has been pruned (TTL) — caller treats that as lost.
 #
 # No internet required after model download. Models are loaded at startup.
 # If Essentia is not installed, falls back to librosa for analysis.
@@ -30,6 +40,7 @@ import struct
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1080,6 +1091,82 @@ def _load_check_audio(path):
     return clip, sr, None
 
 
+# ---- Async instrumental-check job API -------------------------------------
+# The plugin submits a batch of paths and polls later; a single worker thread
+# runs check_instrumental() per path so multi-second audio analysis never
+# sits inside an HTTP request. One sequential worker (nproc=2 — parallel
+# analyses would thrash the TF/librosa runtimes). Results reuse the same
+# ANALYSIS_CACHE the sync endpoint uses, so instrumental + acoustic verdicts
+# for a path cost one analysis.
+
+JOBS = {}       # job_id -> {state, done, total, results, paths, ts}
+_JOBS_LOCK = threading.Lock()
+_JOB_TTL = 3600      # keep finished jobs an hour for slow/stalled pollers
+_MAX_JOBS = 32       # plugin caps pending jobs well below this
+_job_seq = 0
+
+
+def _prune_jobs_locked():
+    """Drop jobs nobody will collect. Caller holds _JOBS_LOCK.
+
+    A job's `ts` refreshes on every finished file, so `now - ts > TTL` means:
+    done long ago, queued behind a worker that died, or a running job whose
+    worker stopped mid-file — all safe to drop (the caller re-submits the
+    unmarked files)."""
+    now = time.time()
+    for jid in [j for j, job in JOBS.items() if now - job["ts"] > _JOB_TTL]:
+        del JOBS[jid]
+    # Unbounded growth guard: evict oldest finished job, never a live one.
+    while len(JOBS) > _MAX_JOBS:
+        finished = [j for j, job in JOBS.items() if job["state"] in ("done", "failed")]
+        if not finished:
+            break
+        del JOBS[min(finished, key=lambda j: JOBS[j]["ts"])]
+
+
+def _job_worker():
+    """Pull queued jobs one at a time and run the instrumental/acoustic check
+    on each path. Per-path failures are recorded inline ({"path", "error"})
+    so the caller still gets verdicts for the rest of the batch."""
+    global ERRORS
+    while True:
+        with _JOBS_LOCK:
+            job_id = next((jid for jid, job in JOBS.items()
+                           if job["state"] == "queued"), None)
+            if job_id is None:
+                job = None
+            else:
+                job = JOBS[job_id]
+                job["state"] = "running"
+                job["ts"] = time.time()
+        if job is None:
+            time.sleep(1.0)
+            continue
+        log.info("job %s: starting %d path(s)", job_id, job["total"])
+        for path in job["paths"]:
+            # One bad path must not kill the worker thread — a dead worker
+            # would strand every queued job until the callers give up.
+            try:
+                result, err = check_instrumental(path, need_vocal_ratio=True)
+            except Exception as e:  # noqa: BLE001 — worker must survive anything
+                result, err = None, f"exception: {e}"
+            rec = {"path": path}
+            if err:
+                ERRORS += 1
+                rec["error"] = err
+                log.warning("job %s: %s failed: %s", job_id, path, err)
+            else:
+                rec.update(result)
+            with _JOBS_LOCK:
+                job["results"].append(rec)
+                job["done"] += 1
+                job["ts"] = time.time()
+        with _JOBS_LOCK:
+            job["state"] = "done"
+            job["ts"] = time.time()
+        log.info("job %s: finished %d/%d path(s)", job_id, job["done"], job["total"])
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         msg = fmt % args
@@ -1164,10 +1251,27 @@ class Handler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
             return
+        if path.startswith("/instrumental-check/job"):
+            # Query string rides along in self.path; the plugin sends ?id=...
+            base, _, query = path.partition("?")
+            if base == "/instrumental-check/job":
+                jid = (urllib.parse.parse_qs(query).get("id") or [""])[0]
+                with _JOBS_LOCK:
+                    job = JOBS.get(jid)
+                    if job is None:
+                        out = {"ok": False, "error": "unknown job"}
+                    else:
+                        out = {"ok": True, "id": jid, "state": job["state"],
+                               "done": job["done"], "total": job["total"]}
+                        if job["state"] == "done":
+                            out["results"] = job["results"]
+                if not out["ok"]:
+                    return self._send(404, out)
+                return self._send(200, out)
         self._send(404, {"error": "not found"})
 
     def do_POST(self):
-        global ANALYSES, FINGERPRINTS, COMPARES, ERRORS
+        global ANALYSES, FINGERPRINTS, COMPARES, ERRORS, _job_seq
         self._t0 = time.time()
         path = self.path.rstrip("/")
         if path == "/analyze":
@@ -1283,6 +1387,26 @@ class Handler(BaseHTTPRequestHandler):
             )
             self._send(200, {"ok": True, **result})
             return
+        if path == "/instrumental-check/batch":
+            req, err = self._read_body()
+            if err:
+                return self._send(400, {"error": err})
+            paths = req.get("paths") or []
+            if (not isinstance(paths, list)
+                    or not paths
+                    or not all(isinstance(p, str) and p for p in paths)):
+                return self._send(400, {"error": "paths: non-empty list of strings required"})
+            if len(paths) > 200:
+                return self._send(400, {"error": "too many paths (max 200)"})
+            with _JOBS_LOCK:
+                _prune_jobs_locked()
+                _job_seq += 1
+                jid = f"j{_job_seq}-{int(time.time())}"
+                JOBS[jid] = {"state": "queued", "done": 0, "total": len(paths),
+                             "results": [], "paths": paths, "ts": time.time()}
+            log.info("job %s queued: %d path(s)", jid, len(paths))
+            self._send(200, {"ok": True, "jobId": jid, "total": len(paths)})
+            return
         self._send(404, {"error": "not found"})
 
 
@@ -1323,6 +1447,8 @@ if __name__ == "__main__":
     import threading
     # Start model downloads in background so /health responds immediately
     threading.Thread(target=load_models, daemon=True).start()
+    # Background worker for POST /instrumental-check/batch jobs.
+    threading.Thread(target=_job_worker, daemon=True).start()
     start_heartbeat()
     log.info("=" * 60)
     log.info("%s starting", SERVICE)

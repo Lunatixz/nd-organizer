@@ -533,6 +533,29 @@ pub(crate) mod wasm {
                 }
                 return Ok(());
             }
+            if req.payload == "essentia-poll" {
+                // Collect finished instrumental/acoustic verdicts. Keep the
+                // chain alive while any library still waits: fresh random id
+                // each round (a fixed id collides — the host deletes the
+                // schedule entry only AFTER this callback returns), and
+                // refresh the flag so a task's re-arm check sees a live chain.
+                for text in crate::scan::essentia_poll_jobs(&cfg) {
+                    log_info(&text);
+                }
+                if !cfg.essentia_url.trim().is_empty()
+                    && crate::store::kv()
+                        .list("essentia.job.")
+                        .map(|k| !k.is_empty())
+                        .unwrap_or(false)
+                {
+                    let _ = crate::store::kv().set(
+                        "essentia.polling",
+                        crate::state::now_ts().to_string().into_bytes(),
+                    );
+                    let _ = host::scheduler::schedule_one_time(15, "essentia-poll", "");
+                }
+                return Ok(());
+            }
             log_warn(&format!("unknown scheduler callback payload: {}", req.payload));
             Ok(())
         }

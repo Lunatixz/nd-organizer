@@ -5,6 +5,7 @@
 use std::path::Path;
 
 use nd_pdk::host;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::config::{Config, Mode};
@@ -2818,6 +2819,19 @@ pub fn plan_enrich_step(
     ));
     let mut report_parts = Vec::new();
     let mut actions: Vec<serde_json::Value> = Vec::new();
+    // Collect verdicts the sidecar finished since the last poll before doing
+    // new work: applied writes write titles and persist the checked flags.
+    for text in essentia_poll_jobs(cfg) {
+        crate::wasm::log_info(&text);
+        actions.push(json!({"ts": crate::state::now_ts(), "text": text}));
+    }
+    if crate::store::kv()
+        .list("essentia.job.")
+        .map(|k| !k.is_empty())
+        .unwrap_or(false)
+    {
+        essentia_arm_poll();
+    }
     let mut total_autotags = 0usize;
     let mut total_replaygains = 0usize;
     let enrich_start = std::time::SystemTime::now();
@@ -3313,166 +3327,39 @@ pub fn plan_enrich_step(
                     }));
                 }
             }
-            // Pass 1: Verify instrumental performance — trust but verify.
-            // If labeled "(Instrumental)", verify and strip if not instrumental.
-            // If not labeled but IS instrumental, append "(Instrumental)".
-            if cfg.verify_instrumental && !cfg.essentia_url.trim().is_empty() {
+            // Instrumental + acoustic verification via the sidecar's async
+            // job API: collect the unchecked files, hand the sidecar one
+            // batch, and let essentia_poll_jobs apply the verdicts (this
+            // task's next run, the essentia-poll callback, or the next task
+            // start). Running the analysis inline burned 25s+ of the task
+            // budget per album and always timed out before a verdict came back.
+            if (cfg.verify_instrumental || cfg.verify_acoustic)
+                && !cfg.essentia_url.trim().is_empty()
+                && !past(enrich_start, task_budget)
+            {
+                let mut pending: Vec<(std::path::PathBuf, String)> = Vec::new();
                 for (rel, tags) in &files {
-                    if past(enrich_start, enrich_budget) { break; }
-                    let title = tags.title.clone();
-                    let abs = abs_of(rel);
-                    // Custom meta flag: checked once, ever. Lives in the FILE
-                    // so organizer renames/moves can't lose it — the path-keyed
-                    // KV cache missed after every move and re-ran Essentia on
-                    // the same track every pass.
-                    if crate::tags::is_checked(&abs, crate::tags::FLAG_INSTRUMENTAL) {
+                    if tags.title.trim().is_empty() {
                         continue;
                     }
-                    // Gate: Lidarr-tracked artists stay Lidarr's business.
+                    let abs = abs_of(rel);
+                    // Custom meta flag: checked once, ever (file-resident,
+                    // survives moves) + Lidarr gate — never touch tracked artists.
                     if !crate::wasm::should_write_tags(cfg, tags.album_artist.as_str()) {
                         continue;
                     }
-                    let is_instrumental = essentia_check_instrumental(
-                        cfg,
-                        library_id,
-                        &abs,
-                        "instrumental",
-                        cap_ms(enrich_start, task_budget, 25_000),
-                    )
-                    .and_then(|v| v.get("isInstrumental").and_then(|b| b.as_bool()));
-
-                    // Re-read title from file tag to avoid stale KV cache
-                    // causing double-suffix on subsequent runs.
-                    let current_title = crate::tags::read_tags(&abs)
-                        .map(|t| t.title)
-                        .filter(|t| !t.is_empty())
-                        .unwrap_or_else(|| title.clone());
-                    let current_lower = current_title.to_lowercase();
-                    let current_has_label = current_lower.contains("instrumental");
-
-                    if let Some(is_instrumental) = is_instrumental {
-                    if current_has_label && !is_instrumental {
-                        // Labeled instrumental but NOT actually instrumental — strip the label.
-                        let stripped = crate::tags::strip_instrumental(&current_title);
-                        if stripped != current_title {
-                            let _ = crate::tags::write_title(&abs, &stripped);
-                            crate::wasm::log_info(&format!(
-                                "instrumental: stripped from '{}' -> '{}' (not truly instrumental)",
-                                current_title, stripped
-                            ));
-                            actions.push(serde_json::json!({
-                                "ts": crate::state::now_ts(),
-                                "text": format!("instrumental: stripped from '{}' (not truly instrumental)", current_title),
-                            }));
-                            if cfg.scan_after_tag_write {
-                                let _ = crate::wasm::trigger_navidrome_scan(cfg);
-                            }
-                        }
-                    } else if is_instrumental && !current_has_label {
-                        // Instrumental but not labeled — append "(Instrumental)".
-                        let new_title = format!("{} (Instrumental)", current_title);
-                        let _ = crate::tags::write_title(&abs, &new_title);
-                        crate::wasm::log_info(&format!(
-                            "instrumental: appended to '{}' -> '{}'",
-                            current_title, new_title
-                        ));
-                        actions.push(serde_json::json!({
-                            "ts": crate::state::now_ts(),
-                            "text": format!("instrumental: appended to '{}'", title),
-                        }));
-                        if cfg.scan_after_tag_write {
-                            let _ = crate::wasm::trigger_navidrome_scan(cfg);
-                        }
+                    let instr_done = !cfg.verify_instrumental
+                        || crate::tags::is_checked(&abs, crate::tags::FLAG_INSTRUMENTAL);
+                    let acous_done = !cfg.verify_acoustic
+                        || crate::tags::is_checked(&abs, crate::tags::FLAG_ACOUSTIC);
+                    if instr_done && acous_done {
+                        continue;
                     }
-                    // Check succeeded and the label is reconciled — persist
-                    // the flag so this track never evaluates again.
-                    if let Err(e) = crate::tags::mark_checked(&abs, crate::tags::FLAG_INSTRUMENTAL) {
-                        crate::wasm::log_warn(&format!("instrumental: mark checked {rel}: {e}"));
-                    }
-                    }
+                    pending.push((abs, tags.title.clone()));
                 }
-            }
-            // Pass 2: Verify acoustic performance - trust but verify.
-            // If labeled "(Acoustic)", verify via librosa harmonic ratio and strip if not acoustic.
-            // If not labeled but IS acoustic, append "(Acoustic)" to title.
-            // Acoustic = high harmonic content relative to percussive (HPSS separation).
-            // Own budget window: sharing enrich_start with pass 1 meant a slow
-            // instrumental pass always exhausted the shared 15s enrich_budget
-            // first, so pass 2's past() check broke instantly and acoustic
-            // verification never ran here. Bounded by the overall task budget
-            // so the task still cannot overrun the 30s host deadline.
-            let acoustic_start = std::time::SystemTime::now();
-            if cfg.verify_acoustic && !cfg.essentia_url.trim().is_empty() {
-                for (rel, tags) in &files {
-                    if past(acoustic_start, enrich_budget) || past(enrich_start, task_budget) { break; }
-                    let title = tags.title.clone();
-                    let abs = abs_of(rel);
-                    // Custom meta flag: checked once, ever (see instrumental).
-                    if crate::tags::is_checked(&abs, crate::tags::FLAG_ACOUSTIC) {
-                        continue;
-                    }
-                    // Gate: Lidarr-tracked artists stay Lidarr's business.
-                    if !crate::wasm::should_write_tags(cfg, tags.album_artist.as_str()) {
-                        continue;
-                    }
-                    let is_acoustic = essentia_check_instrumental(
-                        cfg,
-                        library_id,
-                        &abs,
-                        "acoustic",
-                        cap_ms(enrich_start, task_budget, 25_000),
-                    )
-                    .and_then(|v| is_acoustic_from_val(&v));
-
-                    // Re-read title from file tag to avoid stale KV cache
-                    // causing double-suffix on subsequent runs.
-                    let current_title = crate::tags::read_tags(&abs)
-                        .map(|t| t.title)
-                        .filter(|t| !t.is_empty())
-                        .unwrap_or_else(|| title.clone());
-                    let current_lower = current_title.to_lowercase();
-                    let current_has_label = current_lower.contains("acoustic");
-
-                    if let Some(is_acoustic) = is_acoustic {
-                    if current_has_label && !is_acoustic {
-                        // Labeled acoustic but NOT actually acoustic — strip the label.
-                        let stripped = crate::tags::strip_acoustic(&current_title);
-                        if stripped != current_title {
-                            let _ = crate::tags::write_title(&abs, &stripped);
-                            crate::wasm::log_info(&format!(
-                                "acoustic: stripped from '{}' -> '{}' (not truly acoustic)",
-                                current_title, stripped
-                            ));
-                            actions.push(serde_json::json!({
-                                "ts": crate::state::now_ts(),
-                                "text": format!("acoustic: stripped from '{}' (not truly acoustic)", current_title),
-                            }));
-                            if cfg.scan_after_tag_write {
-                                let _ = crate::wasm::trigger_navidrome_scan(cfg);
-                            }
-                        }
-                    } else if is_acoustic && !current_has_label {
-                        // Acoustic but not labeled — append "(Acoustic)".
-                        let new_title = format!("{} (Acoustic)", current_title);
-                        let _ = crate::tags::write_title(&abs, &new_title);
-                        crate::wasm::log_info(&format!(
-                            "acoustic: appended to '{}' -> '{}'",
-                            current_title, new_title
-                        ));
-                        actions.push(serde_json::json!({
-                            "ts": crate::state::now_ts(),
-                            "text": format!("acoustic: appended to '{}'", title),
-                        }));
-                        if cfg.scan_after_tag_write {
-                            let _ = crate::wasm::trigger_navidrome_scan(cfg);
-                        }
-                    }
-                    // Check succeeded and the label is reconciled — persist
-                    // the flag so this track never evaluates again.
-                    if let Err(e) = crate::tags::mark_checked(&abs, crate::tags::FLAG_ACOUSTIC) {
-                        crate::wasm::log_warn(&format!("acoustic: mark checked {rel}: {e}"));
-                    }
-                    }
+                for text in essentia_submit_batch(cfg, library_id, pending) {
+                    crate::wasm::log_info(&text);
+                    actions.push(json!({"ts": crate::state::now_ts(), "text": text}));
                 }
             }
             if cfg.scan_after_tag_write && remain_ms(enrich_start, task_budget) >= 6_000 {
@@ -3666,6 +3553,19 @@ pub fn meta_refresh_step(cfg: &Config, library_id: i32) -> Result<String, String
     let cfg = &eff;
     let root = lib_root(library_id)?;
 
+    // Collect finished instrumental/acoustic verdicts first — even when this
+    // sweep defers or cools down, applied checks must not wait for a full pass.
+    for text in essentia_poll_jobs(cfg) {
+        crate::wasm::log_info(&text);
+    }
+    if crate::store::kv()
+        .list("essentia.job.")
+        .map(|k| !k.is_empty())
+        .unwrap_or(false)
+    {
+        essentia_arm_poll();
+    }
+
     // Skip if the organize pipeline is active (walk/index/verify/group in progress).
     // meta_refresh and organize share the same queue — running meta_refresh
     // during any organize phase blocks the pipeline and stalls the run.
@@ -3753,6 +3653,9 @@ pub fn meta_refresh_step(cfg: &Config, library_id: i32) -> Result<String, String
     let mut seen_dirs: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut dir_files_cache: std::collections::HashMap<String, Vec<(String, TrackTags)>> =
         std::collections::HashMap::new();
+    // Files whose instrumental/acoustic verdict is still pending — submitted
+    // as one sidecar batch after the chunk (verdicts land via the poll chain).
+    let mut pending_checks: Vec<(std::path::PathBuf, String)> = Vec::new();
 
     crate::wasm::log_info(&format!(
         "meta_refresh: library={} starting at {}/{}, {} files total",
@@ -3960,7 +3863,7 @@ pub fn meta_refresh_step(cfg: &Config, library_id: i32) -> Result<String, String
 
         if let Some(cur) = cur.as_ref() {
             let mut changed = false;
-            let mut cur_title = cur.title.clone();
+            let cur_title = cur.title.clone();
 
             // ReplayGain: only when the track gain tag is missing AND the
             // per-track meta flag says the analysis never ran.
@@ -4077,94 +3980,27 @@ pub fn meta_refresh_step(cfg: &Config, library_id: i32) -> Result<String, String
                 }
             }
 
-            // Instrumental check — trust but verify.
-            // If labeled "(Instrumental)", verify and strip if not instrumental.
-            // If not labeled but IS instrumental, append "(Instrumental)".
-            // cur_title tracks writes within this iteration — genre/RG/mbid/
-            // acoustic writes never touch the title, so no re-read is needed.
-            if cfg.verify_instrumental
+            // Instrumental + acoustic verification: collect instead of
+            // checking inline — multi-second analysis burned the chunk's
+            // budget here and timed out before any verdict came back. The
+            // batch is submitted after the loop; verdicts arrive via the
+            // poll chain (essentia-poll callback / next run's poll-at-start).
+            // cur_title only tracks title writes — genre/RG/mbid writes never
+            // touch it, so the value here is still the file's title.
+            if (cfg.verify_instrumental || cfg.verify_acoustic)
                 && !cfg.essentia_url.trim().is_empty()
                 && !cur_title.trim().is_empty()
                 && !past(start, budget)
                 // Custom meta flag: checked once, ever (file-resident, survives
                 // moves) + Lidarr gate — never touch tracked artists.
-                && !crate::tags::is_checked(&abs, crate::tags::FLAG_INSTRUMENTAL)
                 && crate::wasm::should_write_tags(cfg, &cur.album_artist)
             {
-                let is_instrumental = essentia_check_instrumental(
-                    cfg,
-                    library_id,
-                    &abs,
-                    "instrumental",
-                    cap_ms(start, budget, 25_000),
-                )
-                .and_then(|v| v.get("isInstrumental").and_then(|b| b.as_bool()));
-                let has_instrumental_label = cur_title.to_lowercase().contains("instrumental");
-                if let Some(is_instrumental) = is_instrumental {
-                if has_instrumental_label && !is_instrumental {
-                    let stripped = crate::tags::strip_instrumental(&cur_title);
-                    if stripped != cur_title {
-                        if crate::tags::write_title(&abs, &stripped).unwrap_or(false) {
-                            changed = true;
-                        }
-                        cur_title = stripped;
-                    }
-                } else if is_instrumental && !has_instrumental_label {
-                    let new_title = format!("{} (Instrumental)", cur_title);
-                    if crate::tags::write_title(&abs, &new_title).unwrap_or(false) {
-                        changed = true;
-                    }
-                    cur_title = new_title;
-                }
-                // Check succeeded and the label is reconciled — persist the
-                // flag so this track never evaluates again.
-                if let Err(e) = crate::tags::mark_checked(&abs, crate::tags::FLAG_INSTRUMENTAL) {
-                    crate::wasm::log_warn(&format!("instrumental: mark checked {rel}: {e}"));
-                }
-                }
-            }
-
-            // Acoustic check — trust but verify.
-            // Uses instrumental-check endpoint: acoustic = not instrumental + low vocal ratio.
-            if cfg.verify_acoustic
-                && !cfg.essentia_url.trim().is_empty()
-                && !cur_title.trim().is_empty()
-                && !past(start, budget)
-                // Custom meta flag: checked once, ever (file-resident, survives
-                // moves) + Lidarr gate — never touch tracked artists.
-                && !crate::tags::is_checked(&abs, crate::tags::FLAG_ACOUSTIC)
-                && crate::wasm::should_write_tags(cfg, &cur.album_artist)
-            {
-                let is_acoustic = essentia_check_instrumental(
-                    cfg,
-                    library_id,
-                    &abs,
-                    "acoustic",
-                    cap_ms(start, budget, 25_000),
-                )
-                .and_then(|v| is_acoustic_from_val(&v));
-                let has_acoustic_label = cur_title.to_lowercase().contains("acoustic");
-                if let Some(is_acoustic) = is_acoustic {
-                if has_acoustic_label && !is_acoustic {
-                    let stripped = crate::tags::strip_acoustic(&cur_title);
-                    if stripped != cur_title {
-                        if crate::tags::write_title(&abs, &stripped).unwrap_or(false) {
-                            changed = true;
-                        }
-                        cur_title = stripped;
-                    }
-                } else if is_acoustic && !has_acoustic_label {
-                    let new_title = format!("{} (Acoustic)", cur_title);
-                    if crate::tags::write_title(&abs, &new_title).unwrap_or(false) {
-                        changed = true;
-                    }
-                    cur_title = new_title;
-                }
-                // Check succeeded and the label is reconciled — persist the
-                // flag so this track never evaluates again.
-                if let Err(e) = crate::tags::mark_checked(&abs, crate::tags::FLAG_ACOUSTIC) {
-                    crate::wasm::log_warn(&format!("acoustic: mark checked {rel}: {e}"));
-                }
+                let instr_done = !cfg.verify_instrumental
+                    || crate::tags::is_checked(&abs, crate::tags::FLAG_INSTRUMENTAL);
+                let acous_done = !cfg.verify_acoustic
+                    || crate::tags::is_checked(&abs, crate::tags::FLAG_ACOUSTIC);
+                if !(instr_done && acous_done) {
+                    pending_checks.push((abs.clone(), cur_title.clone()));
                 }
             }
 
@@ -4175,6 +4011,12 @@ pub fn meta_refresh_step(cfg: &Config, library_id: i32) -> Result<String, String
 
         cursor += 1;
         processed += 1;
+    }
+
+    // Hand the collected files to the sidecar's async job API; verdicts are
+    // applied by the poll chain, not here.
+    for text in essentia_submit_batch(cfg, library_id, pending_checks) {
+        crate::wasm::log_info(&text);
     }
 
     // One rescan for the whole chunk (not per file) — same gate plan_enrich
@@ -4399,62 +4241,428 @@ fn basename(rel: &str) -> &str {
     }
 }
 
-/// Query Essentia `/instrumental-check` (with KV cache keyed by sidecar path).
-/// Returns `None` on network/timeout/HTTP failure so callers never strip a valid
-/// label on transient errors. The acoustic path passes `vocalRatio: true` —
-/// without it the sidecar skips HPSS and always returns `vocalRatio: 0.0`,
-/// which makes `is_acoustic_from_val` derive false for every track.
-fn essentia_check_instrumental(
-    cfg: &Config,
-    library_id: i32,
-    abs: &Path,
-    cache_prefix: &str,
-    timeout_ms: i32,
-) -> Option<serde_json::Value> {
-    let path_str = sidecar_path(library_id, abs);
-    let cache_key = format!("{cache_prefix}:{path_str}");
-    if let Ok(Some(v)) = crate::store::kv().get(&cache_key) {
-        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&v) {
-            // Never trust a cached failure (pre-3.1.8 mount paths cached
-            // {"ok":false} permanently) — drop it and re-query.
-            if val.get("ok").and_then(|b| b.as_bool()) == Some(false) {
-                let _ = crate::store::kv().delete(&cache_key);
-            } else {
-                return Some(val);
-            }
-        }
-    }
-    let base = cfg.essentia_url.trim().trim_end_matches('/');
-    // Only the acoustic verdict derives from vocalRatio; the instrumental
-    // path uses the voice classifier and would just pay for unused HPSS.
-    let body = if cache_prefix == "acoustic" {
-        serde_json::json!({"path": path_str, "vocalRatio": true})
-    } else {
-        serde_json::json!({"path": path_str})
-    };
-    let mut headers = std::collections::HashMap::new();
-    headers.insert("Content-Type".into(), "application/json".into());
+// ---- Async essentia instrumental/acoustic job API ---------------------------
+// The sidecar exposes a job API (POST /instrumental-check/batch +
+// GET /instrumental-check/job): we hand it a batch of paths and collect
+// verdicts from a poll chain instead of burning the task budget on
+// multi-second audio analysis (which always timed out and never produced a
+// verdict). Mirrors the AcoustID verify flow; one analysis serves BOTH the
+// instrumental and acoustic flag because the sidecar always computes
+// vocalRatio.
+
+fn essentia_job_key(library_id: i32) -> String {
+    format!("essentia.job.{library_id}")
+}
+
+/// Consecutive polls without progress before a job is abandoned (15s polls
+/// → 15 min of a "running" job producing nothing = wedged worker).
+const ESENTIA_STALLED_POLLS: u32 = 60;
+/// Poll attempts for transport failures (dead sidecar etc.).
+const ESENTIA_MAX_ATTEMPTS: u32 = 20;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct EssentiaJobFile {
+    /// Plugin-side absolute path — where the verdict gets written.
+    abs: String,
+    /// Title at submit time; fallback when the file's tags can't be re-read.
+    title: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct EssentiaJob {
+    /// Sidecar job id (in-memory there: a restart turns every poll into 404).
+    id: String,
+    files: Vec<EssentiaJobFile>,
+    /// Polls without progress (Running/transport failure) — bounds wedged jobs.
+    attempts: u32,
+    /// `done` of the last poll, to detect progress on long batches.
+    last_done: u32,
+    ts: i64,
+}
+
+enum EssentiaJobPoll {
+    Done(Vec<Value>),
+    /// Sidecar no longer knows the id (restart or TTL prune) — the files
+    /// were never marked checked, so they re-check on the next pass.
+    Lost,
+    /// `done` = files finished so far (progress detection for stall-out).
+    Running(u32),
+    Unreachable,
+}
+
+fn essentia_fetch_job(base: &str, id: &str) -> EssentiaJobPoll {
     let req = nd_pdk::host::http::HTTPRequest {
-        method: "POST".into(),
-        url: format!("{base}/instrumental-check"),
-        headers,
+        method: "GET".into(),
+        url: format!("{base}/instrumental-check/job?id={id}"),
+        headers: std::collections::HashMap::new(),
         no_follow_redirects: false,
-        body: body.to_string().into_bytes(),
-        timeout_ms,
+        body: vec![],
+        // Status GETs answer in ms; a hung sidecar must fail the round fast —
+        // the caller breaks on the first transport failure, so this bounds a
+        // whole poll round well inside the scheduler's 30s deadline.
+        timeout_ms: 5_000,
     };
     match nd_pdk::host::http::send(req) {
         Ok(Some(resp)) if resp.status_code == 200 => {
-            let val: serde_json::Value = serde_json::from_slice(&resp.body).ok()?;
-            // Cache only successes: a cached {"ok":false} pins a bad verdict
-            // (or a stale mount path) for the life of the key.
-            if val.get("ok").and_then(|b| b.as_bool()) == Some(false) {
-                return None;
+            match serde_json::from_slice::<Value>(&resp.body)
+                .ok()
+                .and_then(|v| {
+                    let state = v.get("state").and_then(|s| s.as_str()).unwrap_or("");
+                    let done = v.get("done").and_then(|d| d.as_u64()).unwrap_or(0) as u32;
+                    match state {
+                        "done" => Some(EssentiaJobPoll::Done(
+                            v.get("results")
+                                .and_then(|r| r.as_array())
+                                .cloned()
+                                .unwrap_or_default(),
+                        )),
+                        "queued" | "running" => Some(EssentiaJobPoll::Running(done)),
+                        _ => None,
+                    }
+                }) {
+                Some(p) => p,
+                None => EssentiaJobPoll::Unreachable,
             }
-            let _ = crate::store::kv().set(&cache_key, resp.body);
-            Some(val)
         }
-        _ => None,
+        Ok(Some(resp)) if resp.status_code == 404 => EssentiaJobPoll::Lost,
+        _ => EssentiaJobPoll::Unreachable,
     }
+}
+
+/// Reconcile one path's verdicts into its tags: strip/append the
+/// `(Instrumental)` / `(Acoustic)` label per enabled check, then persist the
+/// file-resident checked flag so the track never re-evaluates. A missing
+/// verdict (sidecar recorded an error for this path) marks nothing — the
+/// file retries on the next pass. Returns action texts for writes.
+fn essentia_apply_verdicts(cfg: &Config, file: &EssentiaJobFile, val: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let abs = std::path::Path::new(&file.abs);
+    // Re-read the live title: another pass may have rewritten it since
+    // submit; the stored title is only a fallback.
+    let mut title = crate::tags::read_tags(abs)
+        .map(|t| t.title)
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| file.title.clone());
+    let mut wrote = false;
+
+    if cfg.verify_instrumental && !crate::tags::is_checked(abs, crate::tags::FLAG_INSTRUMENTAL) {
+        if let Some(is_instr) = val.get("isInstrumental").and_then(|b| b.as_bool()) {
+            if !title.trim().is_empty() {
+                let has_label = title.to_lowercase().contains("instrumental");
+                if has_label && !is_instr {
+                    let stripped = crate::tags::strip_instrumental(&title);
+                    if stripped != title
+                        && crate::tags::write_title(abs, &stripped).unwrap_or(false)
+                    {
+                        out.push(format!(
+                            "instrumental: stripped from '{}' (not truly instrumental)",
+                            title
+                        ));
+                        title = stripped;
+                        wrote = true;
+                    }
+                } else if is_instr && !has_label {
+                    let new_title = format!("{} (Instrumental)", title);
+                    if crate::tags::write_title(abs, &new_title).unwrap_or(false) {
+                        out.push(format!("instrumental: appended to '{}'", title));
+                        title = new_title;
+                        wrote = true;
+                    }
+                }
+            }
+            // Verdict known and label reconciled — persist the flag.
+            if let Err(e) = crate::tags::mark_checked(abs, crate::tags::FLAG_INSTRUMENTAL) {
+                crate::wasm::log_warn(&format!(
+                    "instrumental: mark checked {}: {e}",
+                    file.abs
+                ));
+            }
+        }
+    }
+
+    if cfg.verify_acoustic && !crate::tags::is_checked(abs, crate::tags::FLAG_ACOUSTIC) {
+        if let Some(is_acoustic) = is_acoustic_from_val(val) {
+            if !title.trim().is_empty() {
+                let has_label = title.to_lowercase().contains("acoustic");
+                if has_label && !is_acoustic {
+                    let stripped = crate::tags::strip_acoustic(&title);
+                    if stripped != title
+                        && crate::tags::write_title(abs, &stripped).unwrap_or(false)
+                    {
+                        out.push(format!(
+                            "acoustic: stripped from '{}' (not truly acoustic)",
+                            title
+                        ));
+                        wrote = true;
+                    }
+                } else if is_acoustic && !has_label {
+                    let new_title = format!("{} (Acoustic)", title);
+                    if crate::tags::write_title(abs, &new_title).unwrap_or(false) {
+                        out.push(format!("acoustic: appended to '{}'", title));
+                        wrote = true;
+                    }
+                }
+            }
+            if let Err(e) = crate::tags::mark_checked(abs, crate::tags::FLAG_ACOUSTIC) {
+                crate::wasm::log_warn(&format!("acoustic: mark checked {}: {e}", file.abs));
+            }
+        }
+    }
+
+    // One scan trigger per apply round instead of one per write.
+    if wrote && cfg.scan_after_tag_write {
+        if let Err(e) = crate::wasm::trigger_navidrome_scan(cfg) {
+            crate::wasm::log_warn(&format!("trigger_navidrome_scan: {e}"));
+        }
+    }
+    out
+}
+
+/// Poll every library's pending job batches: apply finished verdicts, drop
+/// jobs the sidecar no longer knows (404) or that stalled out, keep the rest.
+/// Deletes the `essentia.polling` flag when nothing is left. Returns action
+/// texts; scheduling the next poll round is the caller's job.
+pub(crate) fn essentia_poll_jobs(cfg: &Config) -> Vec<String> {
+    let mut out = Vec::new();
+    if cfg.essentia_url.trim().is_empty() {
+        return out;
+    }
+    let keys = match crate::store::kv().list("essentia.job.") {
+        Ok(k) => k,
+        Err(_) => return out,
+    };
+    if keys.is_empty() {
+        let _ = crate::store::kv().delete("essentia.polling");
+        return out;
+    }
+    let base = cfg.essentia_url.trim().trim_end_matches('/');
+    let mut any_left = false;
+    for key in keys {
+        let Ok(Some(raw)) = crate::store::kv().get(&key) else {
+            continue;
+        };
+        let jobs: Vec<EssentiaJob> = match serde_json::from_slice(&raw) {
+            Ok(j) => j,
+            Err(_) => {
+                let _ = crate::store::kv().delete(&key);
+                continue;
+            }
+        };
+        let total = jobs.len();
+        let mut idx = 0usize;
+        let mut kept: Vec<EssentiaJob> = Vec::new();
+        let mut transport_failed = false;
+        while idx < total {
+            // Transport failure earlier in this round: every not-yet-visited
+            // job would fail the same way — bump them all (bounds how long a
+            // dead sidecar pins the record) instead of burning a timeout each.
+            if transport_failed {
+                let mut job = jobs[idx].clone();
+                job.attempts += 1;
+                if job.attempts < ESENTIA_MAX_ATTEMPTS {
+                    job.ts = crate::state::now_ts();
+                    kept.push(job);
+                } else {
+                    out.push(format!(
+                        "essentia: job {} unreachable {} time(s) — {} file(s) re-check next pass",
+                        job.id,
+                        job.attempts,
+                        job.files.len()
+                    ));
+                }
+                idx += 1;
+                continue;
+            }
+            let job = &jobs[idx];
+            match essentia_fetch_job(base, &job.id) {
+                EssentiaJobPoll::Done(results) => {
+                    crate::wasm::log_info(&format!(
+                        "essentia: job {} done — applying {} verdict(s)",
+                        job.id,
+                        results.len()
+                    ));
+                    for (i, file) in job.files.iter().enumerate() {
+                        // The sidecar answers in submission order; a short
+                        // results array means the tail never finished.
+                        let Some(val) = results.get(i) else { break };
+                        out.extend(essentia_apply_verdicts(cfg, file, val));
+                    }
+                }
+                EssentiaJobPoll::Lost => {
+                    out.push(format!(
+                        "essentia: job {} lost (sidecar restarted?) — {} file(s) re-check next pass",
+                        job.id,
+                        job.files.len()
+                    ));
+                }
+                EssentiaJobPoll::Running(done) => {
+                    let mut job = job.clone();
+                    if done > job.last_done {
+                        // New files finished — a long batch legitimately takes
+                        // minutes, so reset the stall counter on any progress.
+                        job.last_done = done;
+                        job.attempts = 0;
+                        job.ts = crate::state::now_ts();
+                        kept.push(job);
+                    } else {
+                        job.attempts += 1;
+                        if job.attempts < ESENTIA_STALLED_POLLS {
+                            job.ts = crate::state::now_ts();
+                            kept.push(job);
+                        } else {
+                            out.push(format!(
+                                "essentia: job {} stalled at {}/{} — {} file(s) re-check next pass",
+                                job.id,
+                                job.last_done,
+                                job.files.len(),
+                                job.files.len()
+                            ));
+                        }
+                    }
+                }
+                EssentiaJobPoll::Unreachable => {
+                    // Don't advance: the transport branch handles this job
+                    // (and the rest) on the next pass through the loop.
+                    transport_failed = true;
+                    continue;
+                }
+            }
+            idx += 1;
+        }
+        if kept.is_empty() {
+            let _ = crate::store::kv().delete(&key);
+        } else {
+            if let Ok(v) = serde_json::to_vec(&kept) {
+                let _ = crate::store::kv().set(&key, v);
+            }
+            any_left = true;
+        }
+    }
+    if !any_left {
+        let _ = crate::store::kv().delete("essentia.polling");
+    }
+    out
+}
+
+/// Ensure one poll chain is running. The `essentia.polling` flag carries the
+/// last arm time: one-time schedules don't survive a Navidrome restart, so a
+/// flag older than 10 minutes means the chain died and must be re-armed.
+fn essentia_arm_poll() {
+    let now = crate::state::now_ts();
+    if let Ok(Some(v)) = crate::store::kv().get("essentia.polling") {
+        let armed_at = String::from_utf8_lossy(&v).parse::<i64>().unwrap_or(0);
+        if now - armed_at < 600 {
+            return; // chain alive
+        }
+        crate::wasm::log_info("essentia: stale poll flag — re-arming after restart");
+    }
+    let _ = crate::store::kv()
+        .set("essentia.polling", now.to_string().into_bytes());
+    // Random schedule id: the host deletes the entry only AFTER the callback
+    // returns, so a fixed id re-scheduled from inside the callback collides.
+    let _ = host::scheduler::schedule_one_time(15, "essentia-poll", "");
+}
+
+/// Queue a batch of files for background instrumental/acoustic verification:
+/// POST the paths to the sidecar's `/instrumental-check/batch`, remember the
+/// batch in KV so `essentia_poll_jobs` can collect verdicts, and arm the poll
+/// chain. Files already waiting on a verdict are skipped. Returns action texts.
+fn essentia_submit_batch(
+    cfg: &Config,
+    library_id: i32,
+    files: Vec<(std::path::PathBuf, String)>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if files.is_empty() || cfg.essentia_url.trim().is_empty() {
+        return out;
+    }
+    let base = cfg.essentia_url.trim().trim_end_matches('/');
+    // Fail fast while the sidecar is down; circuit_probe answers with a
+    // throttled (1/min) live health check that clears the circuit when the
+    // service comes back — nothing else would ever clear it.
+    let headers = std::collections::HashMap::new();
+    if !crate::net::circuit_probe("essentia", &format!("{base}/health"), &headers, 5_000) {
+        return out;
+    }
+    let key = essentia_job_key(library_id);
+    let mut jobs: Vec<EssentiaJob> = crate::store::kv()
+        .get(&key)
+        .ok()
+        .flatten()
+        .and_then(|v| serde_json::from_slice(&v).ok())
+        .unwrap_or_default();
+    let pending: std::collections::HashSet<String> = jobs
+        .iter()
+        .flat_map(|j| j.files.iter().map(|f| f.abs.clone()))
+        .collect();
+    let fresh: Vec<EssentiaJobFile> = files
+        .into_iter()
+        .filter(|(abs, _)| !pending.contains(&abs.to_string_lossy().into_owned()))
+        .map(|(abs, title)| EssentiaJobFile {
+            abs: abs.to_string_lossy().into_owned(),
+            title,
+        })
+        .collect();
+    if fresh.is_empty() {
+        return out;
+    }
+
+    let now = crate::state::now_ts();
+    let mut submitted = 0usize;
+    for chunk in fresh.chunks(100) {
+        let paths: Vec<String> = chunk
+            .iter()
+            .map(|f| sidecar_path(library_id, std::path::Path::new(&f.abs)))
+            .collect();
+        let mut headers = std::collections::HashMap::new();
+        headers.insert("Content-Type".into(), "application/json".into());
+        let req = nd_pdk::host::http::HTTPRequest {
+            method: "POST".into(),
+            url: format!("{base}/instrumental-check/batch"),
+            headers,
+            no_follow_redirects: false,
+            body: json!({"paths": paths}).to_string().into_bytes(),
+            timeout_ms: 10_000,
+        };
+        match nd_pdk::host::http::send(req) {
+            Ok(Some(resp)) if resp.status_code == 200 => {
+                let id = serde_json::from_slice::<Value>(&resp.body)
+                    .ok()
+                    .and_then(|v| v.get("jobId").and_then(|x| x.as_str()).map(String::from))
+                    .unwrap_or_default();
+                if id.is_empty() {
+                    crate::net::circuit_mark_failed("essentia");
+                    break;
+                }
+                crate::net::circuit_clear("essentia");
+                jobs.push(EssentiaJob {
+                    id,
+                    files: chunk.to_vec(),
+                    attempts: 0,
+                    last_done: 0,
+                    ts: now,
+                });
+                submitted += chunk.len();
+            }
+            _ => {
+                crate::net::circuit_mark_failed("essentia");
+                crate::wasm::log_warn(
+                    "essentia: batch submit failed — verdicts deferred to next pass",
+                );
+                break;
+            }
+        }
+    }
+    if submitted > 0 {
+        if let Ok(v) = serde_json::to_vec(&jobs) {
+            let _ = crate::store::kv().set(&key, v);
+        }
+        out.push(format!(
+            "essentia: queued {submitted} file(s) for instrumental/acoustic verification"
+        ));
+        essentia_arm_poll();
+    }
+    out
 }
 
 /// Derive acoustic status from an `/instrumental-check` payload: accepts an
