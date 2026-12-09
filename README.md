@@ -46,6 +46,11 @@ A [Navidrome](https://www.navidrome.org/) plugin (Rust → WebAssembly, packaged
 - **Skip-content limiter**: skip-heavy (low-star) tracks never dominate your
   queues — choose `exclude` / `third` / `lessThanHalf` (default) / `half` /
   `none` for how much may appear. No files moved.
+- **Holiday & classical filter**: every file is classified into persistent
+  in-file tags (**`ND_HOLIDAY`** / **`ND_CLASSICAL`** — genre + title analysis)
+  and one checkbox (`filterHolidayClassical`) drops those titles from returns
+  through the proxy, following the same per-list coverage checkboxes as the
+  keyword filter. Off by default; no files are moved.
 - **Favorites sync**: Navidrome (the hub, Subsonic stars) <-> Last.fm loved
   tracks; any Subsonic-compatible client participates automatically through
   server-side stars.
@@ -73,7 +78,10 @@ A [Navidrome](https://www.navidrome.org/) plugin (Rust → WebAssembly, packaged
   (credits/styles), TheAudioDB (artwork/genre fallback), and Genius (lyrics);
   reads/writes Kodi-style `album.nfo`/`artist.nfo` sidecars.
 - **Integrates with Lidarr** (metadata/classification source, optional Lidarr
-  naming schema, force-search for incomplete **monitored** albums) and
+  naming schema, force-search for incomplete **monitored** albums, and
+  **activation of incomplete albums Lidarr knows but doesn't monitor** —
+  monitor + `AlbumSearch` so the download lands back in your inbox for the
+  next pass) and
   **AudioMuse-AI** (acoustic BPM/key/mood tags, re-sync after renames).
 - **Player-friendly**: runs only when nothing is playing (`runOnlyWhenIdle`), in
   small background batches, and **triggers a Navidrome rescan after every album
@@ -150,6 +158,19 @@ Before enabling features, configure the required API keys and sidecar URLs:
    `replayGainReference`), artwork, lyrics, acoustic tags, `album.nfo` /
    `artist.nfo`, and the optional no-audio-folder cleanup
    (`cleanupNoAudioFolders`).
+   **Instrumental/acoustic verification** runs as background jobs (batched to
+   the Essentia sidecar, polled later — it never blocks the run) and
+   reconciles the `(Instrumental)` / `(Acoustic)` title labels + file flags.
+   Every file is classified into the **`ND_HOLIDAY` / `ND_CLASSICAL`** category
+   tags here and in the metadata refresh. Incomplete albums Lidarr knows but
+   doesn't monitor are **activated** (monitor + `AlbumSearch`) so their
+   downloads re-enter the inbox.
+
+**Feeder flow:** new music lands in the inbox library (`/unsorted` by
+convention) and is processed into the destination collection (`/music`), then
+the inbox is swept empty (dirs pruned, `cleanupNoAudioFolders`). Processing
+history lives **in the files themselves** (`ND_*` tags), so idle re-checks
+never redo work — even after moves or restarts.
 
 **Safety model:** `mode: dryRun` is the default — it plans and reports but writes
 nothing. Review the report/status, then switch to `apply`. If a required
@@ -183,11 +204,16 @@ granularity:
   album's `album.nfo` (`<rating>` / `<userrating>`) takes priority over the
   calculated average when present. (Lidarr is a push target, not an input;
   MusicBrainz exposes no ratings, so NFO is the external input source.)
-- **Initial rating** seeds from the strongest signal: Lidarr track/album rating
-  (directly used), or Last.fm playcount (higher playcount → more stars, up to
-  4.5 ceiling) + Last.fm loved (floors at 3 stars).
+- **Initial rating** (first sight only): every concrete external rating —
+  **Lidarr track + Lidarr album + Discogs community** (`useCommunityRatings`)
+  and **Navidrome's own numeric rating** (via `ratingSyncPullFromNavidrome`) —
+  is **averaged**. With no source, the configurable base curve applies: a loved
+  track floors at `lovedBaseStars` (3.0), playcount earns +1★ per
+  `playsPerStarStep` (5) plays, capped at `baseRatingCeiling` (4.5).
 - **Published to Navidrome** (`setRating` + `star`/`unstar`) once a track has ≥
   `starMinSamples` observed listens. Star/unstar mirrors the loved threshold.
+  **Net-0 tallies publish nothing** (0★ reads as "unrated" in Navidrome
+  anyway); only changed values are pushed (differ-checked).
 - Stored in the plugin's KVStore, keyed by **file path + filename** — so it
   survives restarts, and if you enable `persistenceBackend = mysql` it lives in
   your own durable database.
@@ -246,7 +272,7 @@ sync and scrobble will retry automatically via the circuit breaker.
 
 - **Navidrome** starred tracks → seed as 3-star loved (requires `ratingSyncPullFromNavidrome` + apply mode; only if no local data yet)
 - **Last.fm / Libre.fm** playcount + loved → seed baseline on first sight
-- **Lidarr** track/album rating → seed initial rating (highest concrete wins)
+- **Lidarr** track/album rating → seed initial rating (**averaged** with the other sources)
 - **Discogs** community ratings → seed initial rating (if `useCommunityRatings` enabled)
 - **MusicBrainz** release type + tracklist → classification + auto-tagging
 
@@ -272,6 +298,9 @@ sync and scrobble will retry automatically via the circuit breaker.
 | Setting | Default | Purpose |
 |---------|---------|---------|
 | `starTallyEnabled` | true | Master switch for the rating system |
+| `lovedBaseStars` | 3.0 | Base stars for a loved track when no external rating exists (seed curve) |
+| `playsPerStarStep` | 5 | Full plays per +1★ on the base seed curve |
+| `baseRatingCeiling` | 4.5 | Cap for the playcount-driven part of the base seed curve |
 | `scrobbleProvider` | none | Scrobble backend: none/lastfm/librefm |
 | `ratingSyncWriteToLidarr` | false | Push ratings to Lidarr (track + album) |
 | `ratingSyncPullFromNavidrome` | false | Import manual ratings from Navidrome UI |
@@ -287,17 +316,26 @@ sync and scrobble will retry automatically via the circuit breaker.
 | `forceRefingerprintUnknownArtist` | false | Re-fingerprint files whose artist/album artist is missing or a placeholder (companion to `forceFingerprint`) |
 | `verifyInstrumental` | false | Verify instrumental tracks via Essentia + librosa |
 | `verifyAcoustic` | false | Verify acoustic performance via the sidecar's voice/instrumental classifier + vocal-energy ratio |
+| `filterHolidayClassical` | false | Drop holiday & classical titles from returns (classified into `ND_HOLIDAY`/`ND_CLASSICAL` tags; follows the keyword filter's per-list coverage checkboxes) |
+| `lidarrForceSearchIncomplete` | false | Incomplete-album handling: `AlbumSearch` for monitored albums, and monitor + search for albums Lidarr knows but doesn't monitor (downloads re-enter the inbox) |
 | `metaRefreshEnabled` | false | Enable background metadata refresh when pipeline is idle |
 | `metaRefreshCron` | `*/30 * * * *` | Cron schedule for metadata refresh checks |
 | `metaRefreshCooldownDays` | 30 | Skip the full-library refresh sweep until N days after the last complete pass (0 = off) |
 
 ### Conflict resolution
 
-- **First sight**: highest concrete rating wins (Lidarr > Last.fm/Libre.fm > playcount mapping)
+- **First sight**: all concrete sources are **averaged** (Lidarr track +
+  Lidarr album + Discogs community + Navidrome's numeric rating); the
+  playcount/loved mapping only applies when no source rated the track.
+  Base curve knobs: `lovedBaseStars` / `playsPerStarStep` / `baseRatingCeiling`.
 - **Ongoing**: plugin DB is authoritative — computed rating propagates outward
+- **Pushes differ-check**: Lidarr and ListenBrainz only receive a rating when
+  ours actually changed (the last pushed value is remembered per target)
 - **Loved = OR**: if any source says loved, mark as loved
 - **ListenBrainz**: uses recording MBID from file tags (must be tagged for track-level sync)
 - **Album ratings**: release_group_mbid fetched from MusicBrainz cache
+- No source exposes a *rating date*, so "most recent rating wins" degrades to
+  the differ-checks above. Full audit: [docs/RATINGS.md](docs/RATINGS.md).
 
 ### MusicBrainz note
 
@@ -435,9 +473,10 @@ Circuit breakers protect all providers: Retry (5min) → Cooldown (30min) → De
 
 #### Per-track analysis flags (file-resident gates)
 
-Five freeform tags written **into the track itself** record which analyses have
-run. The gate travels with the file, so organizer renames/moves can't lose it —
-the KV index is re-keyed on rename and used to forget everything:
+Seven freeform tags written **into the track itself** record which analyses have
+run and what the file is. The gate travels with the file, so organizer
+renames/moves can't lose it — the KV index is re-keyed on rename and used to
+forget everything:
 
 | Flag | Set when | Bypasses | Force re-run |
 |------|----------|----------|--------------|
@@ -446,6 +485,12 @@ the KV index is re-keyed on rename and used to forget everything:
 | `ND_ACOUSTIC_CHECKED` | Librosa HPSS vocal ratio computed + label reconciled | acoustic-check lookup | — |
 | `ND_ESSENTIA_CHECKED` | Essentia genre/mood analysis written | `/analyze` (previously re-ran every 7 days) | — |
 | `ND_REPLAYGAIN_CHECKED` | ReplayGain analysis written (same save as the RG tags) | sidecar `/replaygain` fetch — also covers MP4, where RG keys never map and the tag gate can never fire | — |
+| `ND_HOLIDAY` | File classified holiday (genre tokens + title/album keywords) | re-classification (absence is re-checked each pass, so a later genre fill still lands) | — |
+| `ND_CLASSICAL` | File classified classical (genre: classical/baroque/opera/orchestral/symphonic/chamber) | same as above | — |
+
+The two category tags feed the **holiday & classical filter** (see
+*Playback filtering*): their titles are pushed to the proxy while
+`filterHolidayClassical` is on.
 
 A flag is written only when the analysis actually succeeded; failed checks
 retry next pass. The KV-side `_acoustid_checked` flag + MBID exemptions remain
@@ -927,6 +972,19 @@ searching is a deliberate choice. The master switch (`keywordFilterEnabled`)
 turns the whole feature off regardless of the checkboxes. Files are never
 touched. (`FILTER_KEYWORDS` on the proxy container is only a startup fallback.)
 
+### Holiday & classical filter (`filterHolidayClassical`)
+
+Independent master toggle with the **same five coverage checkboxes** as the
+keyword filter. The plugin classifies every file during enrich/metadata
+refresh — genre tokens first (Christmas/Holiday/Festive/Yuletide/Hanukkah/
+Kwanzaa…; Classical/Baroque/Opera/Orchestral/Symphonic/Chamber), then curated
+title/album keywords for untagged corpora (word-bounded so *Santana* never
+matches "santa"; bare "holiday"/"noel" excluded) — and persists the result in
+the **`ND_HOLIDAY` / `ND_CLASSICAL`** file tags. Classified titles are pushed
+to the proxy with the filters on every stats pass; the proxy drops matching
+titles from the ticked lists. Absence is re-checked each pass, so files whose
+genre arrives later still get classified.
+
 ### Skip-content limiter (`skipContentMode`)
 Every `statsPollMinutes` the plugin publishes each track's **weight** plus the
 **skip-heavy ID set** to the proxy via `POST /filters` (always pushed, even in dry-run). A track is
@@ -1042,6 +1100,10 @@ Pushing the tag also re-publishes the sidecar Docker images
   speed); subsequent passes are incremental.
 - After renames, Navidrome favorites/playcounts survive only if **Persistent
   IDs** are enabled in Navidrome config.
+- No rating source exposes a *rating date*, so cross-source conflicts resolve
+  by differ-checks rather than "most recent wins"; ListenBrainz numeric
+  ratings are pushed but not read back (its feedback API is loved/hated only).
+  See [docs/RATINGS.md](docs/RATINGS.md).
 
 ## Sponsor
 
