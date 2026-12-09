@@ -87,17 +87,18 @@ Make three realities hold in the live nd-organizer deployment, and keep user-fac
 - [ ] R10 dead config (librefmUser/librefmPassword parsed, never read) — note in docs
 
 ### Phase 6 — Docs & markdowns
-- [ ] README feature list: async job API, ND_HOLIDAY/ND_CLASSICAL, new checkbox
-- [ ] Settings reference: every new/changed setting explained
-- [ ] Setup guide: end-to-end (sidecars, plugin, verification, drain, filtering)
-- [ ] "What is happening" section: pipeline stages explained for users
-- [ ] Flag table (ND_* tags) extended
+- [x] README feature list: async job API, ND_HOLIDAY/ND_CLASSICAL, new checkbox — **done (7952d0b)**
+- [x] Settings reference: every new/changed setting explained — **done**
+- [x] Setup guide: end-to-end (sidecars, plugin, verification, drain, filtering) — **done** (new features need no new setup; toggles in tables)
+- [x] "What is happening" section: pipeline stages explained for users — **done** (pipeline + Feeder-flow paragraph)
+- [x] Flag table (ND_* tags) extended — **done** (five → seven tags)
 
 ### Phase 7 — Gates, deploy, live verify, commit
-- [ ] cargo test / clippy -D warnings / wasm build / py_compile
-- [ ] Push sidecars (push_sidecar.py --check), build.ps1 -Install, enable plugin
-- [ ] Live-verify: unknowns=0 trajectory, unsorted drains, ND_* tags appearing, proxy filters
-- [ ] Commit
+- [x] cargo test / clippy -D warnings / wasm build / py_compile — **gated per commit (122 tests)**
+- [x] 9 commits this session (d7832b3 → 7952d0b),5 deployed
+- [ ] **Combined deploy pending**: plugin (112464b + 9f63442) + webhook sidecar (R5 rating field) — held until drain watcher sees plan_move / cross-library move / album fill
+- [ ] Push sidecars + build.ps1 -Install + enable — **after milestones**
+- [ ] Live-verify: ratings publish count on dashboard, holiday titles flowing, Lidarr activation log line
 
 ## Next Step
 Collect both explore-subagent reports → write gap list into findings.md → start Phase 2.

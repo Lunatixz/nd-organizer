@@ -112,6 +112,12 @@ Holiday classification ALSO helps Truth 1: the `[Unknown Album]` holiday corpus 
 - **Working theory**: intermittent I/O-layer fault under scanner write-storm (NOT the morning SMB cause — nothing touched the file over SMB since recovery; plugin writes files+mysql-sidecar KV only, never navidrome.db). If it recurs → full rebuild via the morning playbook (healthy-table copy + FTS backfill + triggers + swap).
 - **Sidecar note**: essentia status polls sometimes lose to GIL-hogs during heavy analysis (5s timeout → "unreachable ×20" give-ups; files self-heal by re-queue). Candidate fix: poll timeout 5s→15s (round stays <30s callback deadline due to transport-break).
 
+### Incident #2 — 2026-12-09 ~23:41Z: SQLITE_CORRUPT_INDEX recurred ONCE — **diagnosed transient, not persistent**
+- Same album (`6xWF7x1Mb8rjxi1w2WFrv5`) as incident #1; occurred mid-rescan (scanner session + deploy-triggered rescans + "already scanning" contention).
+- **Evidence it is NOT a corrupt index**: full `integrity_check` ok, FTS5 `integrity-check` ok, simple column no-op updates on the failing row pass, AND the exact full-column UPDATE the scanner runs passes ×2 — a real corrupt index fails deterministically.
+- Assessment: transient garbage page-read under heavy concurrent write load (storage/WAL pressure), non-fatal — the row's metadata refresh is skipped and retried next scan. Incident #1 (morning, SMB-opened file) WAS real corruption and was fully recovered.
+- Actions: hot backup `/data/db-backups/navidrome-20261209-1745.db` intact, WAL kept truncated, recurrence watcher re-armed for 3h (`watch_db_corruption.ps1`).
+
 ## Sidecar deployment facts (this session)
 - Portainer REST: http://192.168.0.21:9000/api, X-Api-Key (endpoint 13). No MCP configured in session.
 - Container exec start route: `POST /api/endpoints/13/docker/exec/{execId}/start` (NOT /api/exec/{id}/start).
