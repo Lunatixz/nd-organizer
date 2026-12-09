@@ -199,6 +199,14 @@ pub struct Config {
     pub star_min_samples: i32,
     /// Tracks rated at or above this star value are marked loved/favorite.
     pub loved_threshold_stars: f64,
+    /// Base rating for a loved track when NO external rating exists — the
+    /// seed curve: loved starts here, every playsPerStarStep full plays add
+    /// +1★ up to baseRatingCeiling (defaults: 3.0 / 5 / 4.5).
+    pub loved_base_stars: f64,
+    /// Full plays per +1★ step in the base seed curve.
+    pub plays_per_star_step: i64,
+    /// Ceiling for the playcount-driven part of the base seed curve.
+    pub base_rating_ceiling: f64,
     /// Push plugin star ratings to Lidarr when publishing to Navidrome.
     /// Requires lidarrUrl + lidarrApiKey. Only works for tracked artists.
     pub rating_sync_write_to_lidarr: bool,
@@ -487,6 +495,9 @@ impl Default for Config {
             star_ignore_percent: 5,
             star_min_samples: 3,
             loved_threshold_stars: 3.0,
+            loved_base_stars: 3.0,
+            plays_per_star_step: 5,
+            base_rating_ceiling: 4.5,
             rating_sync_write_to_lidarr: false,
             rating_sync_pull_from_navidrome: false,
             lastfm_scrobble: false,
@@ -627,7 +638,8 @@ const CONFIG_KEYS: &[&str] = &[
         "filterLive", "filterAlbums", "filterSearch", "filterHolidayClassical",
         "keywordFilterEnabled", "starTallyEnabled", "starHalfPlayPercent",
     "starFullPlayPercent", "starIgnorePercent", "starMinSamples",
-    "lovedThresholdStars", "lastfmScrobble", "listenbrainzScrobble",
+    "lovedThresholdStars", "lovedBaseStars", "playsPerStarStep",
+    "baseRatingCeiling", "lastfmScrobble", "listenbrainzScrobble",
     "scrobbleProvider", "lastfmImportPlaycount", "rollbackRunId",
     "logWebhookUrl", "logWebhookToken", "persistenceBackend", "persistenceUrl",
     "mysqlHost", "mysqlPort", "mysqlName", "mysqlUser", "mysqlPassword",
@@ -850,6 +862,19 @@ impl Config {
                 if (1.0..=5.0).contains(&x) {
                     c.loved_threshold_stars = x;
                 }
+            }
+        }
+        if let Some(v) = map.get("lovedBaseStars") {
+            if let Ok(x) = v.trim().parse::<f64>() {
+                c.loved_base_stars = x.clamp(0.0, 5.0);
+            }
+        }
+        if let Some(v) = map.get("playsPerStarStep") {
+            c.plays_per_star_step = v.trim().parse().unwrap_or(c.plays_per_star_step).max(1);
+        }
+        if let Some(v) = map.get("baseRatingCeiling") {
+            if let Ok(x) = v.trim().parse::<f64>() {
+                c.base_rating_ceiling = x.clamp(0.0, 5.0);
             }
         }
         c.lastfm_scrobble = bool(map, "lastfmScrobble", c.lastfm_scrobble);

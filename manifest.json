@@ -1067,6 +1067,30 @@
           "maximum": 5,
           "description": "Tracks rated at or above this star value are marked as loved/favorite (Navidrome star + LOVED tag)."
         },
+        "lovedBaseStars": {
+          "type": "number",
+          "title": "Base rating for loved tracks",
+          "default": 3,
+          "minimum": 0,
+          "maximum": 5,
+          "description": "When no external rating exists (Lidarr/Discogs), a loved track starts at this many stars. Part of the base seed curve applied on a track's first listen."
+        },
+        "playsPerStarStep": {
+          "type": "integer",
+          "title": "Plays per +1 star (base curve)",
+          "default": 5,
+          "minimum": 1,
+          "maximum": 50,
+          "description": "Every N full plays add +1 star to the starting rating of an unloved track (base seed curve, no external rating)."
+        },
+        "baseRatingCeiling": {
+          "type": "number",
+          "title": "Base rating ceiling",
+          "default": 4.5,
+          "minimum": 0,
+          "maximum": 5,
+          "description": "The playcount-driven part of the base seed curve never starts a track above this many stars."
+        },
         "ratingSyncWriteToLidarr": {
           "type": "boolean",
           "title": "Push ratings to Lidarr",
@@ -2172,6 +2196,18 @@
             {
               "type": "Control",
               "scope": "#/properties/lovedThresholdStars"
+            },
+            {
+              "type": "Control",
+              "scope": "#/properties/lovedBaseStars"
+            },
+            {
+              "type": "Control",
+              "scope": "#/properties/playsPerStarStep"
+            },
+            {
+              "type": "Control",
+              "scope": "#/properties/baseRatingCeiling"
             },
             {
               "type": "Control",

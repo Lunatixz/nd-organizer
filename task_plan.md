@@ -72,6 +72,20 @@ Make three realities hold in the live nd-organizer deployment, and keep user-fac
 - [x] Deployed `d1becd04…` re-enabled
 - [ ] End-to-end observation: `Lidarr: … monitoring + AlbumSearch` log line → download → /unsorted → processed
 
+### Phase 5c — rating system repairs — **committed (112464b), deploy held for drain validation** ✅
+- [x] R1 avg: `avg_rating` (tested) — first-sight seed averages Lidarr track + Lidarr album + Discogs (was highest-wins priority)
+- [x] R4 skip-0: Navidrome setRating skipped for net-0 tallies (loved/unstar still runs) — "if no rating exists we skip"
+- [x] R5: webhook getSong carries the numeric `rating` + pull seeds `seed_from_rating(rating)` (was forced 3.0★ loved-floor)
+- [x] R6 differ-checks: `rating_already_pushed`/`rating_mark_pushed` (marked only after success) on Lidarr track/album + LB track/album/artist; LB rate fns return success through `listenbrainz_post` (was fire-and-forget re-pushing every stats pass)
+- [x] R7: no source exposes rating dates → newest-wins degrades to differ-checks (documented; spec said "if available")
+- [x] R11 double-scrobble fixed (scrobbleProvider=librefm suppresses the lastfm branch)
+- [x] R13 dashboard: `star.lastpub` + `last_published_count()` feed the heartbeat `ratings` key + describe() (webhook hardcoded 0)
+- [x] R12: four doc contradictions corrected
+- [x] R2 (user answer: expose as settings): `lovedBaseStars` (3.0) / `playsPerStarStep` (5) / `baseRatingCeiling` (4.5) — full config+manifest+UI plumbing, `seed_initial_rating(&Config)`, knob test (122 tests)
+- [x] Gates: 122 tests, clippy -D warnings, wasm, webhook py_compile
+- [ ] Deploy (plugin + webhook sidecar) after drain milestones land
+- [ ] R10 dead config (librefmUser/librefmPassword parsed, never read) — note in docs
+
 ### Phase 6 — Docs & markdowns
 - [ ] README feature list: async job API, ND_HOLIDAY/ND_CLASSICAL, new checkbox
 - [ ] Settings reference: every new/changed setting explained

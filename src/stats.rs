@@ -6,6 +6,7 @@
 // Derives a weight and builds/updates a Navidrome playlist of the top picks so
 // high-weight songs surface more often and frequently-skipped ones don't.
 
+use crate::config::Config;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -184,17 +185,22 @@ pub fn star_credit(t: &StarTally) -> f64 {
 }
 
 /// Seed a first-seen tally's initial rating from listening history:
-/// a Last.fm "loved" track starts at a floor of 3.0 stars; a higher playcount
-/// earns more starting stars (diminishing), capped. `full` already holds the
-/// playcount baseline. This maps history to a fair starting point before the
-/// user's own listening re-rates it.
-pub fn seed_initial_rating(mut t: StarTally, playcount: i64, loved: bool) -> StarTally {
-    // Loved floor: at least 3 stars.
-    let mut credit: f64 = if loved { 3.0 } else { 0.0 };
+/// a loved track starts at `lovedBaseStars` (default 3.0); a higher playcount
+/// earns more starting stars — one step per `playsPerStarStep` full plays,
+/// capped at `baseRatingCeiling`. `full` already holds the playcount
+/// baseline. This maps history to a fair starting point before the user's
+/// own listening re-rates it.
+pub fn seed_initial_rating(
+    mut t: StarTally,
+    playcount: i64,
+    loved: bool,
+    cfg: &Config,
+) -> StarTally {
+    // Loved floor: at least the configured base.
+    let mut credit: f64 = if loved { cfg.loved_base_stars } else { 0.0 };
     t.loved = loved;
-    // Playcount rewards: every 5 plays adds a star step up to a 4.5 ceiling,
-    // so a heavily-played but unloved track can still start high.
-    let play_credit: f64 = (playcount as f64 / 5.0).min(4.5);
+    let step = cfg.plays_per_star_step.max(1) as f64;
+    let play_credit: f64 = (playcount as f64 / step).min(cfg.base_rating_ceiling);
     credit = credit.max(play_credit);
     // Convert initial credit into half/full counts. full carries +1 each (and
     // is the playcount), so fold the whole-star part into `full` would inflate
@@ -544,7 +550,7 @@ pub mod host_stats {
             // playcount/loved mapping.
             t = match avg_rating(&ext_ratings) {
                 Some(r) => seed_from_rating(t, r),
-                None => seed_initial_rating(t, baseline, loved),
+                None => seed_initial_rating(t, baseline, loved, cfg),
             };
         }
         let band = star_band(
@@ -1022,7 +1028,7 @@ pub mod host_stats {
                             t = if rating > 0.0 {
                                 seed_from_rating(t, rating)
                             } else {
-                                seed_initial_rating(t, 0, true)
+                                seed_initial_rating(t, 0, true, cfg)
                             };
                             save_star(&t);
                             seeded += 1;
@@ -1779,6 +1785,39 @@ mod tests {
         assert_eq!(avg_rating(&[4.5, 4.0, 3.5]), Some(4.0));
         // Out-of-range junk from a source clamps into the 0-5 band.
         assert_eq!(avg_rating(&[6.0, 7.0]), Some(5.0));
+    }
+
+    #[test]
+    fn base_seed_curve_uses_configured_knobs() {
+        use crate::config::Config;
+        // Defaults: loved base 3.0, step 5 plays, ceiling 4.5.
+        let cfg = Config::default();
+        // Loved floor (3.0) beats playcount 10/5=2.0 -> half = 6.
+        let t = seed_initial_rating(StarTally::default(), 10, true, &cfg);
+        assert_eq!(t.half, 6);
+        assert!(t.loved);
+        // Unloved, heavy playcount: 100/5=20 capped at 4.5 -> half = 9.
+        let t = seed_initial_rating(StarTally::default(), 100, false, &cfg);
+        assert_eq!(t.half, 9);
+        assert!(!t.loved);
+        // Custom knobs win: base 4.0, step 10, ceiling 5.0.
+        let custom = Config {
+            loved_base_stars: 4.0,
+            plays_per_star_step: 10,
+            base_rating_ceiling: 5.0,
+            ..Default::default()
+        };
+        let t = seed_initial_rating(StarTally::default(), 10, true, &custom);
+        assert_eq!(t.half, 8); // 4.0 floor vs 10/10=1.0
+        let t = seed_initial_rating(StarTally::default(), 50, false, &custom);
+        assert_eq!(t.half, 10); // 50/10=5.0 at the ceiling
+        // A zero step can't divide (parse clamps to >=1; guard stays).
+        let guarded = Config {
+            plays_per_star_step: 0,
+            ..Default::default()
+        };
+        let t = seed_initial_rating(StarTally::default(), 10, false, &guarded);
+        assert_eq!(t.half, 9); // step falls back to 1 -> 10.0 capped 4.5
     }
 
     #[test]
