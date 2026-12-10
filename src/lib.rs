@@ -1057,6 +1057,17 @@ pub(crate) mod wasm {
                 // list and chains to group — jumping to group directly could
                 // skip identity verification entirely.
                 Some("verify")
+            } else if present("plan.stash.")
+                || present("cleanup.stack.")
+                || present("enrich.stash.")
+                || present("scan.singles.")
+            {
+                // Post-group phases: group finished and stashed work, but the
+                // cleanup/singles/plan chains die with the queue clear on every
+                // restart — without re-arming cleanup here the stash never
+                // releases and plan_move never runs until the next scheduled
+                // pass (this stranded an entire cycle today).
+                Some("post_group")
             } else {
                 None
             };
@@ -1065,6 +1076,29 @@ pub(crate) mod wasm {
                 "walk" => enqueue_walk_task(library_id),
                 "index" => enqueue_index_task(library_id),
                 "group" => enqueue_group_task(library_id),
+                "post_group" => {
+                    // Resume BOTH post-group chains: singles routing and the
+                    // cleanup walk that releases the plan/enrich stashes.
+                    let mut errs: Vec<String> = Vec::new();
+                    if present("scan.singles.") {
+                        if let Err(e) = enqueue_singles_task(library_id) {
+                            errs.push(format!("singles: {e}"));
+                        }
+                    }
+                    if present("plan.stash.")
+                        || present("cleanup.stack.")
+                        || present("enrich.stash.")
+                    {
+                        if let Err(e) = enqueue_cleanup_task(library_id) {
+                            errs.push(format!("cleanup: {e}"));
+                        }
+                    }
+                    if errs.is_empty() {
+                        Ok(())
+                    } else {
+                        Err(errs.join("; "))
+                    }
+                }
                 _ => enqueue_verify_task(library_id),
             };
             match r {
