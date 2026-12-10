@@ -198,10 +198,13 @@ def _process_job_file(job_id, entry, apikey):
         STATS["matches"] += len(matches)
         STATS["lastMatch"] = int(time.time())
 
-    rg, rg_err = replaygain(path)
+    # ReplayGain is deliberately NOT computed for job files: this result
+    # field has no consumer (the plugin reads ok/path/matches only), and a
+    # full EBU R128 analysis per file took 38-130s — fresh-file verify
+    # batches crawled at ~50 files/40min, stalling the whole pipeline.
+    # Enrich fetches RG on demand via POST /replaygain (plugin-side 7-day
+    # cache) when writeReplayGain actually needs it.
     entry_result = {"path": path, "ok": True, "matches": matches}
-    if rg is not None:
-        entry_result["replaygain"] = rg
     _results_cache[cache_key] = entry_result
     return entry_result
 
