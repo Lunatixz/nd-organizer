@@ -667,6 +667,24 @@
           },
           "description": "Only needed when mirroring plays TO Libre.fm (session auth). Falls back to the Last.fm password when empty - set it if your Libre.fm password differs."
         },
+        "librefmApiKey": {
+          "type": "string",
+          "title": "Libre.fm API key",
+          "default": "",
+          "options": {
+            "format": "password"
+          },
+          "description": "Libre.fm issues its OWN API keys (get one at libre.fm/api-keys.php) - Last.fm keys are rejected there with 'Invalid authentication token'. Falls back to the Last.fm API key when empty (reads only; session auth and play mirroring need this)."
+        },
+        "librefmApiSecret": {
+          "type": "string",
+          "title": "Libre.fm API secret",
+          "default": "",
+          "options": {
+            "format": "password"
+          },
+          "description": "Secret paired with the Libre.fm API key above; required to authenticate the session and mirror plays to Libre.fm. Falls back to the Last.fm API secret when empty."
+        },
         "historySyncEnabled": {
           "type": "boolean",
           "title": "Listen-history sync (hub)",
@@ -1732,6 +1750,20 @@
             {
               "type": "Control",
               "scope": "#/properties/librefmPassword",
+              "options": {
+                "format": "password"
+              }
+            },
+            {
+              "type": "Control",
+              "scope": "#/properties/librefmApiKey",
+              "options": {
+                "format": "password"
+              }
+            },
+            {
+              "type": "Control",
+              "scope": "#/properties/librefmApiSecret",
               "options": {
                 "format": "password"
               }

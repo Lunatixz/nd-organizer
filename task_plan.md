@@ -44,6 +44,9 @@ Make three realities hold in the live nd-organizer deployment, and keep user-fac
 - [x] D1 verify give-up/mtime-repair — **deployed + confirmed live (group ran for lib1 after weeks)**
 - [ ] D3 plan.skipped (target collision) — **re-scoped**: same-library collision = naming nuisance only; the DRAIN-relevant all-skipped case is covered by D4 (folder moves wholesale); optional `-2` suffix disambiguation remains
 - [x] D4 all-kept group cross-library move — **deployed (c958204)**: block opens when source/dest roots differ; apply_group_plan only runs when renames exist; also covers the all-skipped collision case
+- [x] **Chain-death trilogy fixed this session** (all deployed): (1) acoustid bundled-RG removal → verify ~0.3s/file; (2) cleanup self-arming before the walk + no more silent enqueue/parse failures (fa39063); (3) `resume_pipeline` covers `post_group` — restarts re-arm cleanup+singles instead of stranding them (c505d9e, verified live: `init: resuming pass at post_group for library 2`)
+- [ ] **Cleanup walk in progress**: stack982 dirs remaining (~6-13/min under KV contention; ETA ~1.5h) → releases the1,389-group stash → plan_move
+- [ ] **Known follow-up (not blocking milestones)**: plan_singles tasks die to the 30s deadline on cross-device copies (`/unsorted`→`/music`); needs chunking or start-arm like cleanup — singles files wait in queue meanwhile
 - [x] D5 config audit (cleanup+prune ON, no excludes, maxAlbums 40000) — nothing to change
 - [x] D6 root never deleted by design — sub-dirs cleaned; root stays (library mount)
 - [x] Deploy-hygiene lesson: **plugin reload clears the task queue** — a mid-cycle deploy dropped the15:55 stashed plan tasks (1260 groups); pipeline self-heals by re-grouping (fresh walk started17:53 post-deploy). Future deploys: prefer between cycles or expect re-group.

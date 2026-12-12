@@ -356,6 +356,11 @@ pub struct Config {
     /// Libre.fm speaks the same Audioscrobbler API on its own base URL.
     pub librefm_user: String,
     pub librefm_password: String,
+    /// Libre.fm issues its OWN API keys (32 chars, libre.fm/api-keys.php) —
+    /// last.fm keys are rejected there with "Invalid authentication token".
+    /// Falls back to the last.fm key/secret when empty (reads only).
+    pub librefm_api_key: String,
+    pub librefm_api_secret: String,
     /// Listen-history hub (webhook sidecar thread): pull every play from these
     /// sources into the sidecar's listen_history table and mirror plays the
     /// push targets lack. Consumed by the webhook, loaded here so the manifest
@@ -567,6 +572,8 @@ impl Default for Config {
             lastfm_password: String::new(),
             librefm_user: String::new(),
             librefm_password: String::new(),
+            librefm_api_key: String::new(),
+            librefm_api_secret: String::new(),
             history_sync_enabled: false,
             history_sync_sources: "lastfm,librefm,listenbrainz".into(),
             history_sync_push: String::new(),
@@ -674,7 +681,7 @@ const CONFIG_KEYS: &[&str] = &[
      "appleMusicAlbumInfo",
      "metaRefreshEnabled", "metaRefreshCron", "metaRefreshCooldownDays",
      "favoritesSyncBidirectional", "favoritesSyncMinutes",
-    "librefmUser", "librefmPassword",
+    "librefmUser", "librefmPassword", "librefmApiKey", "librefmApiSecret",
     "historySyncEnabled", "historySyncSources", "historySyncPush", "historySyncMinutes",
      "ratingSyncWriteToLidarr", "ratingSyncPullFromNavidrome",
      "useCommunityRatings", "listenbrainzUser",
@@ -806,6 +813,12 @@ impl Config {
         }
         if let Some(v) = map.get("librefmPassword") {
             c.librefm_password = v.to_string();
+        }
+        if let Some(v) = map.get("librefmApiKey") {
+            c.librefm_api_key = v.trim().to_string();
+        }
+        if let Some(v) = map.get("librefmApiSecret") {
+            c.librefm_api_secret = v.trim().to_string();
         }
         c.history_sync_enabled = bool(map, "historySyncEnabled", c.history_sync_enabled);
         if let Some(v) = map.get("historySyncSources") {

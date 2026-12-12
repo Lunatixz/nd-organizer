@@ -218,6 +218,44 @@ pub mod host_favorites {
         }
     }
 
+    /// API key for the configured provider. Libre.fm issues its OWN keys —
+    /// last.fm keys are rejected there (auth error 4) — so prefer the
+    /// librefm* credentials when set, falling back to last.fm (reads only).
+    pub(crate) fn prov_api_key(cfg: &Config) -> String {
+        if cfg.scrobble_provider == "librefm" && !cfg.librefm_api_key.trim().is_empty() {
+            cfg.librefm_api_key.clone()
+        } else {
+            cfg.lastfm_api_key.clone()
+        }
+    }
+
+    /// API secret for the configured provider (same fallback rule as the key).
+    pub(crate) fn prov_api_secret(cfg: &Config) -> String {
+        if cfg.scrobble_provider == "librefm" && !cfg.librefm_api_secret.trim().is_empty() {
+            cfg.librefm_api_secret.clone()
+        } else {
+            cfg.lastfm_api_secret.clone()
+        }
+    }
+
+    /// Account user for the configured provider (librefmUser falls back to lastfmUser).
+    pub(crate) fn prov_user(cfg: &Config) -> String {
+        if cfg.scrobble_provider == "librefm" && !cfg.librefm_user.trim().is_empty() {
+            cfg.librefm_user.clone()
+        } else {
+            cfg.lastfm_user.clone()
+        }
+    }
+
+    /// Account password for the configured provider (librefmPassword falls back).
+    pub(crate) fn prov_password(cfg: &Config) -> String {
+        if cfg.scrobble_provider == "librefm" && !cfg.librefm_password.trim().is_empty() {
+            cfg.librefm_password.clone()
+        } else {
+            cfg.lastfm_password.clone()
+        }
+    }
+
     /// Last.fm method signature: md5 of sorted "namevalue" params (excluding
     /// `api_sig` and `format`) concatenated with the API secret.
     fn api_sig(secret: &str, params: &mut Vec<(String, String)>) -> String {
@@ -242,7 +280,7 @@ pub mod host_favorites {
         ) {
             return None; // offline - fail fast (auto-recovers via probe)
         }
-        let mut q = format!("method={method}&api_key={}&format=json", cfg.lastfm_api_key);
+        let mut q = format!("method={method}&api_key={}&format=json", prov_api_key(cfg));
         for (k, v) in params {
             q.push_str(&format!("&{k}={}", urlencode(v)));
         }
@@ -279,12 +317,12 @@ pub mod host_favorites {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
-        ps.push(("api_key".into(), cfg.lastfm_api_key.clone()));
+        ps.push(("api_key".into(), prov_api_key(cfg)));
         ps.push(("method".into(), method.to_string()));
         if !sk.is_empty() {
             ps.push(("sk".into(), sk.to_string()));
         }
-        let sig = api_sig(&cfg.lastfm_api_secret, &mut ps);
+        let sig = api_sig(&prov_api_secret(cfg), &mut ps);
         ps.push(("api_sig".into(), sig));
         ps.push(("format".into(), "json".into()));
         let body = ps
@@ -339,16 +377,19 @@ pub mod host_favorites {
     /// account lockout). While throttled it returns the last recorded error.
     pub(crate) fn session(cfg: &Config) -> Result<String, String> {
         let pname = provider_name(cfg);
-        if let Ok(Some(v)) = crate::store::kv().get("lastfm.sk") {
+        // Per-provider slot: a cached Last.fm session is useless (and rejected)
+        // against Libre.fm, so switching providers must force a fresh auth.
+        let sk_key = format!("lastfm.sk.{}", cfg.scrobble_provider);
+        if let Ok(Some(v)) = crate::store::kv().get(&sk_key) {
             if let Ok(s) = String::from_utf8(v) {
                 if !s.is_empty() {
                     return Ok(s);
                 }
             }
         }
-        if cfg.lastfm_api_secret.is_empty() || cfg.lastfm_password.is_empty() {
+        if prov_api_secret(cfg).is_empty() || prov_password(cfg).is_empty() {
             return Err(format!(
-                "favorites sync needs lastfmApiSecret + lastfmPassword (for the {pname} session key)"
+                "favorites sync needs an API secret + password (lastfmApiSecret/lastfmPassword or librefmApiSecret/librefmPassword) for the {pname} session key"
             ));
         }
         // Cooldown between real auth attempts (even across callers).
@@ -373,13 +414,14 @@ pub mod host_favorites {
         // md5(username + md5(password)), NOT a `password` param. Sending
         // `password` is rejected with "Authentication Failed" (error 4) even
         // for correct credentials (verified against the API + pylast).
-        let pwd_hash = md5hex(cfg.lastfm_password.as_bytes());
-        let auth_token = md5hex(format!("{}{}", cfg.lastfm_user, pwd_hash).as_bytes());
+        let pwd_hash = md5hex(prov_password(cfg).as_bytes());
+        let auth_user = prov_user(cfg);
+        let auth_token = md5hex(format!("{}{}", auth_user, pwd_hash).as_bytes());
         match lastfm_post(
             cfg,
             "",
             "auth.getMobileSession",
-            &[("username", &cfg.lastfm_user), ("authToken", &auth_token)],
+            &[("username", &auth_user), ("authToken", &auth_token)],
         ) {
             Ok(res) => {
                 let key = res
@@ -387,7 +429,7 @@ pub mod host_favorites {
                     .and_then(|k| k.as_str())
                     .ok_or_else(|| format!("could not obtain {pname} session: {res}"))?
                     .to_string();
-                let _ = crate::store::kv().set("lastfm.sk", key.clone().into_bytes());
+                let _ = crate::store::kv().set(&sk_key, key.clone().into_bytes());
                 let _ = crate::store::kv().delete("lastfm.auth_error");
                 Ok(key)
             }
@@ -772,13 +814,14 @@ pub mod host_favorites {
 
     /// Provider playcount for a track (used to seed the star-tally baseline).
     pub(crate) fn playcount(cfg: &Config, artist: &str, title: &str) -> i64 {
+        let user = prov_user(cfg);
         let res = lastfm_get(
             cfg,
             "track.getInfo",
             &[
                 ("artist", artist),
                 ("track", title),
-                ("username", &cfg.lastfm_user),
+                ("username", &user),
                 ("autocorrect", "0"),
             ],
         );
@@ -793,13 +836,14 @@ pub mod host_favorites {
     /// Whether the user has "loved" this track on the provider (from
     /// track.getInfo's `userloved` flag). Used to seed the initial star rating.
     pub(crate) fn is_loved(cfg: &Config, artist: &str, title: &str) -> bool {
+        let user = prov_user(cfg);
         let res = lastfm_get(
             cfg,
             "track.getInfo",
             &[
                 ("artist", artist),
                 ("track", title),
-                ("username", &cfg.lastfm_user),
+                ("username", &user),
                 ("autocorrect", "0"),
             ],
         );
@@ -812,12 +856,13 @@ pub mod host_favorites {
         let mut loved = Vec::new();
         let mut page = 1;
         let limit = 200;
+        let user = prov_user(cfg);
         loop {
             let res = lastfm_get(
                 cfg,
                 "user.getLovedTracks",
                 &[
-                    ("user", &cfg.lastfm_user),
+                    ("user", &user),
                     ("limit", &limit.to_string()),
                     ("page", &page.to_string()),
                 ],
@@ -859,8 +904,10 @@ pub mod host_favorites {
             crate::wasm::log_info(&format!("favorites sync: {pname} disabled (favoritesSyncLastfm off)"));
             return Ok(summary);
         }
-        if cfg.lastfm_api_key.is_empty() || cfg.lastfm_user.is_empty() {
-            return Err(format!("favorites sync needs lastfmApiKey + lastfmUser (for {pname})"));
+        if prov_api_key(cfg).is_empty() || prov_user(cfg).is_empty() {
+            return Err(format!(
+                "favorites sync needs an API key + user (lastfmApiKey/lastfmUser or librefmApiKey/librefmUser) for {pname}"
+            ));
         }
         let sk = session(cfg)?;
         let max = cfg.favorites_sync_max.max(1);

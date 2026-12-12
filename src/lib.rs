@@ -1467,11 +1467,13 @@ pub(crate) mod wasm {
             "https://ws.audioscrobbler.com"
         };
         let lfm_name = if cfg.scrobble_provider == "librefm" { "Libre.fm" } else { "Last.fm" };
-        if cfg.lastfm_api_key.trim().is_empty() || cfg.lastfm_user.trim().is_empty() {
+        let lfm_key = crate::favorites::host_favorites::prov_api_key(cfg);
+        let lfm_user = crate::favorites::host_favorites::prov_user(cfg);
+        if lfm_key.trim().is_empty() || lfm_user.trim().is_empty() {
             arr.push(json!({"name":lfm_name,"state":"notConfigured","detail":"set lastfmApiKey + lastfmUser"}));
         } else if cfg.favorites_sync_lastfm
-            && !cfg.lastfm_api_secret.trim().is_empty()
-            && !cfg.lastfm_password.trim().is_empty()
+            && !crate::favorites::host_favorites::prov_api_secret(cfg).trim().is_empty()
+            && !crate::favorites::host_favorites::prov_password(cfg).trim().is_empty()
         {
             match lastfm_auth_issue(cfg) {
                 Some(issue) => arr.push(json!({"name":lfm_name,"state":"authFailed","detail":issue})),
@@ -1480,7 +1482,7 @@ pub(crate) mod wasm {
         } else {
             let url = format!(
                 "{lfm_base}/2.0/?method=user.getinfo&user={}&api_key={}&format=json",
-                cfg.lastfm_user, cfg.lastfm_api_key
+                lfm_user, lfm_key
             );
             match probe_ok("lastfm", &url, &empty) {
                 None => arr.push(json!({"name":lfm_name,"state":"ok","detail":"api reachable"})),
@@ -1505,15 +1507,19 @@ pub(crate) mod wasm {
         if !cfg.favorites_sync_lastfm {
             return None;
         }
-        if cfg.lastfm_api_secret.trim().is_empty() || cfg.lastfm_password.trim().is_empty() {
+        if crate::favorites::host_favorites::prov_api_secret(cfg).trim().is_empty()
+            || crate::favorites::host_favorites::prov_password(cfg).trim().is_empty()
+        {
             return None; // covered by a static config warning
         }
-        crate::net::cached("lastfm-auth", 300, || {
-            match crate::favorites::host_favorites::session(cfg) {
+        crate::net::cached(
+            &format!("lastfm-auth.{}", cfg.scrobble_provider),
+            300,
+            || match crate::favorites::host_favorites::session(cfg) {
                 Ok(_) => None,
                 Err(e) => Some(format!("auth failed: {e}")),
-            }
-        })
+            },
+        )
     }
 
     /// Validate config + connectivity and return human-readable warnings shown
@@ -1573,26 +1579,32 @@ pub(crate) mod wasm {
             w.push("verifyIdentity is on but acoustidUrl is empty - files without an MBID/ISRC cannot be verified and will be routed to Singles. Deploy the AcoustID sidecar (acoustid/) and set its URL.".into());
         }
         if cfg.write_playcount
-            && (cfg.lastfm_api_key.trim().is_empty() || cfg.lastfm_user.trim().is_empty())
+            && (crate::favorites::host_favorites::prov_api_key(cfg).trim().is_empty()
+                || crate::favorites::host_favorites::prov_user(cfg).trim().is_empty())
         {
             w.push("writePlaycount requires lastfmApiKey and lastfmUser".into());
         }
         if cfg.lastfm_scrobble || cfg.lastfm_import_playcount {
             let pname = if cfg.scrobble_provider == "librefm" { "Libre.fm" } else { "Last.fm" };
-            if cfg.lastfm_api_key.trim().is_empty()
-                || cfg.lastfm_api_secret.trim().is_empty()
-                || cfg.lastfm_password.trim().is_empty()
+            if crate::favorites::host_favorites::prov_api_key(cfg).trim().is_empty()
+                || crate::favorites::host_favorites::prov_api_secret(cfg).trim().is_empty()
+                || crate::favorites::host_favorites::prov_password(cfg).trim().is_empty()
             {
-                w.push(format!("lastfmScrobble / lastfmImportPlaycount need lastfmApiKey + lastfmApiSecret + lastfmPassword ({pname} session)"));
+                w.push(format!("lastfmScrobble / lastfmImportPlaycount need an API key + secret + password for {pname} (lastfmApi*/lastfmPassword or librefmApi*/librefmPassword)"));
             }
         }
         if cfg.favorites_sync_lastfm {
             let pname = if cfg.scrobble_provider == "librefm" { "Libre.fm" } else { "Last.fm" };
-            if cfg.lastfm_api_secret.trim().is_empty() || cfg.lastfm_password.trim().is_empty() {
-                w.push(format!("favorites sync ({pname}) is on but needs lastfmApiSecret + lastfmPassword (for the session key)"));
+            if cfg.scrobble_provider == "librefm" && cfg.librefm_api_key.trim().is_empty() {
+                w.push("scrobbleProvider is librefm but librefmApiKey is empty - Libre.fm rejects Last.fm API keys; get one at libre.fm/api-keys.php".into());
+            }
+            if crate::favorites::host_favorites::prov_api_secret(cfg).trim().is_empty()
+                || crate::favorites::host_favorites::prov_password(cfg).trim().is_empty()
+            {
+                w.push(format!("favorites sync ({pname}) is on but needs an API secret + password (lastfmApiSecret/lastfmPassword or librefmApiSecret/librefmPassword)"));
             } else if let Some(issue) = lastfm_auth_issue(cfg) {
                 w.push(format!(
-                    "favorites sync ({pname}) cannot log in: {issue}. Check lastfmPassword (and lastfmApiSecret)."
+                    "favorites sync ({pname}) cannot log in: {issue}. Check the {pname} password and API secret/key."
                 ));
             }
             if scan_user(cfg).is_empty() {

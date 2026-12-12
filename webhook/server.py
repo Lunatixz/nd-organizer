@@ -23,6 +23,7 @@ import sqlite3
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
@@ -1504,23 +1505,42 @@ def _as_api_error(data):
 def _as_call(provider, method, params, sk=None, timeout=30):
     cfg = plugin_config() or {}
     api_key = str(cfg.get("lastfmApiKey") or "")
-    if sk is None:
-        q = {"method": method, "api_key": api_key, "format": "json"}
-        q.update({k: str(v) for k, v in params.items()})
-        url = _as_base(provider) + "/2.0/?" + urllib.parse.urlencode(q)
-        with urllib.request.urlopen(url, timeout=timeout) as r:
-            data = json.load(r)
-    else:
-        body = {"method": method, "api_key": api_key, "format": "json", "sk": sk}
-        body.update({k: str(v) for k, v in params.items()})
-        secret = str(cfg.get("lastfmApiSecret") or "")
-        body["api_sig"] = as_api_sig(secret, body)
-        req = urllib.request.Request(
-            _as_base(provider) + "/2.0/",
-            data=urllib.parse.urlencode(body).encode(),
-            headers={"Content-Type": "application/x-www-form-urlencoded"})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            data = json.load(r)
+    secret = str(cfg.get("lastfmApiSecret") or "")
+    if provider == "librefm":
+        # Libre.fm issues its own API keys; last.fm keys are rejected there
+        # with "Invalid authentication token supplied (4)".
+        api_key = str(cfg.get("librefmApiKey") or "") or api_key
+        secret = str(cfg.get("librefmApiSecret") or "") or secret
+    try:
+        # Read methods go unsigned; auth.* always needs an api_sig — sent as
+        # a signed POST (auth.getMobileSession via unsigned GET = error 6).
+        if sk is None and not method.startswith("auth."):
+            q = {"method": method, "api_key": api_key, "format": "json"}
+            q.update({k: str(v) for k, v in params.items()})
+            url = _as_base(provider) + "/2.0/?" + urllib.parse.urlencode(q)
+            with urllib.request.urlopen(url, timeout=timeout) as r:
+                data = json.load(r)
+        else:
+            body = {"method": method, "api_key": api_key, "format": "json"}
+            if sk is not None:
+                body["sk"] = sk
+            body.update({k: str(v) for k, v in params.items()})
+            body["api_sig"] = as_api_sig(secret, body)
+            req = urllib.request.Request(
+                _as_base(provider) + "/2.0/",
+                data=urllib.parse.urlencode(body).encode(),
+                headers={"Content-Type": "application/x-www-form-urlencoded"})
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                data = json.load(r)
+    except urllib.error.HTTPError as e:
+        # Both services put the API error JSON in the body of a 4xx response;
+        # without this we only ever see "HTTP Error 400: Bad Request".
+        try:
+            msg, code = _as_api_error(json.loads(e.read().decode("utf-8", "replace")))
+        except Exception:
+            msg, code = None, None
+        raise RuntimeError("%s %s: %s (%s)" % (
+            provider, method, msg or e.reason, code or e.code)) from None
     if _as_api_error(data) is not None:
         msg, code = _as_api_error(data)
         raise RuntimeError("%s %s: %s (%s)" % (provider, method, msg, code))
@@ -1917,10 +1937,10 @@ def _history_sync_cycle():
         log.info("history pull %s: +%d plays (total %s, backfill=%s)",
                  src, pulled, state.get("total"), bool(state.get("backfill_done")))
     for tgt in pushes:
-        if tgt not in ("librefm", "listenbrainz"):
+        if tgt not in ("librefm", "listenbrainz", "lastfm"):
             continue
         try:
-            n = _history_push_as(tgt, cfg) if tgt == "librefm" else _history_push_lb(cfg)
+            n = _history_push_lb(cfg) if tgt == "listenbrainz" else _history_push_as(tgt, cfg)
             if n:
                 log.info("history push %s: %d plays", tgt, n)
         except Exception as e:
