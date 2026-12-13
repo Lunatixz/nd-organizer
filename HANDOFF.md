@@ -1,6 +1,8 @@
 # Session Handoff — 2026-12-13 (read first when picking up)
 
-Read order: **this file** → `task_plan.md` (phase detail) → `findings.md` (audit detail) → `progress.md` (session log).
+Read `AGENTS.md` first (repo rules: scope = this repo + 5 sidecar dirs only — `acoustid/ webhook/ proxy/ mysql/ essentia/`; Navidrome = logs + plugin config edits only, NEVER Navidrome's own code), then **this file** → `task_plan.md` (phase detail) → `findings.md` (audit detail) → `progress.md` (session log).
+
+> Prior HANDOFF.md (2026-10-20, v3.1.7) superseded — recover with `git show 058f2fa:HANDOFF.md`.
 
 ## Standing rules (user directives — do not violate)
 - **Commit and push when finished.** Gates before every deploy: `cargo clean -p nd-organizer` + `clippy --all-targets -D warnings` + `cargo test` (122) + `wasm32-wasip1` build + `py_compile` changed .py.
