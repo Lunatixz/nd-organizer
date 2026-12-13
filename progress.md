@@ -1,5 +1,7 @@
 # Progress — Three Truths + Docs
 
+> **2026-12-13: session handoff written — read `HANDOFF.md` first** (git/live state, libre.fm auth flow, open queue).
+
 ## Session 2026-12-09 (async API deploy + three truths kickoff)
 
 ### Deployed earlier this session
