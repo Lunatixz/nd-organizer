@@ -224,7 +224,8 @@ pub struct Config {
     pub listenbrainz_scrobble: bool,
     /// Which scrobble provider to use: "none", "lastfm", or "librefm".
     /// When "lastfm", uses lastfmApiKey/lastfmUser. When "librefm", uses
-    /// librefmUrl/librefmUser/librefmSessionKey. Both use the same protocol.
+    /// librefmApiKey/librefmUser (and librefmSessionKey when set — the
+    /// OAuth-approved session). Both use the same protocol.
     pub scrobble_provider: String,
     /// Seed a track's playcount baseline from Last.fm on first observation.
     pub lastfm_import_playcount: bool,
@@ -361,6 +362,11 @@ pub struct Config {
     /// Falls back to the last.fm key/secret when empty (reads only).
     pub librefm_api_key: String,
     pub librefm_api_secret: String,
+    /// OAuth-approved Libre.fm session key (auth.getToken -> browser approve
+    /// -> auth.getSession). When set, favorites/scrobble auth uses it directly
+    /// and skips getMobileSession — Libre.fm's getMobileSession is broken
+    /// server-side (pylast issue #168, dead since <=2016).
+    pub librefm_session_key: String,
     /// Listen-history hub (webhook sidecar thread): pull every play from these
     /// sources into the sidecar's listen_history table and mirror plays the
     /// push targets lack. Consumed by the webhook, loaded here so the manifest
@@ -574,6 +580,7 @@ impl Default for Config {
             librefm_password: String::new(),
             librefm_api_key: String::new(),
             librefm_api_secret: String::new(),
+            librefm_session_key: String::new(),
             history_sync_enabled: false,
             history_sync_sources: "lastfm,librefm,listenbrainz".into(),
             history_sync_push: String::new(),
@@ -682,6 +689,7 @@ const CONFIG_KEYS: &[&str] = &[
      "metaRefreshEnabled", "metaRefreshCron", "metaRefreshCooldownDays",
      "favoritesSyncBidirectional", "favoritesSyncMinutes",
     "librefmUser", "librefmPassword", "librefmApiKey", "librefmApiSecret",
+    "librefmSessionKey",
     "historySyncEnabled", "historySyncSources", "historySyncPush", "historySyncMinutes",
      "ratingSyncWriteToLidarr", "ratingSyncPullFromNavidrome",
      "useCommunityRatings", "listenbrainzUser",
@@ -819,6 +827,9 @@ impl Config {
         }
         if let Some(v) = map.get("librefmApiSecret") {
             c.librefm_api_secret = v.trim().to_string();
+        }
+        if let Some(v) = map.get("librefmSessionKey") {
+            c.librefm_session_key = v.trim().to_string();
         }
         c.history_sync_enabled = bool(map, "historySyncEnabled", c.history_sync_enabled);
         if let Some(v) = map.get("historySyncSources") {
@@ -1281,12 +1292,14 @@ mod tests {
             ("historySyncPush", "librefm"),
             ("historySyncMinutes", "30"),
             ("librefmUser", "me"),
+            ("librefmSessionKey", "sk-abc123"),
         ]));
         assert!(c.history_sync_enabled);
         assert_eq!(c.history_sync_sources, "lastfm, librefm");
         assert_eq!(c.history_sync_push, "librefm");
         assert_eq!(c.history_sync_minutes, 30);
         assert_eq!(c.librefm_user, "me");
+        assert_eq!(c.librefm_session_key, "sk-abc123");
         let d = Config::from_map(&HashMap::new());
         assert!(!d.history_sync_enabled, "opt-in");
         assert_eq!(d.history_sync_sources, "lastfm,librefm,listenbrainz");

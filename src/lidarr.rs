@@ -589,9 +589,24 @@ pub mod host_lidarr {
     pub fn set_album_rating(cfg: &Config, album_id: i64, rating: f64) -> Result<(), String> {
         let base = base_url(cfg);
         let url = format!("{base}/api/v1/album/{album_id}");
-        let body = serde_json::json!({
-            "ratings": { "value": (rating * 10.0).round() / 10.0 }
-        });
+        // Lidarr PUTs expect the FULL resource: fetch current, inject the
+        // rating, PUT it back (partial {"ratings":...} bodies are rejected —
+        // observed live as HTTP 405/409; they can also wipe sibling fields).
+        let mut body = match lidarr_send(cfg, "GET", url.clone(), vec![]) {
+            Ok(Some(resp)) if resp.status_code == 200 => {
+                serde_json::from_slice::<Value>(&resp.body)
+                    .map_err(|e| format!("bad album body: {e}"))?
+            }
+            Ok(Some(resp)) => {
+                return Err(format!(
+                    "GET album before setRating returned HTTP {}",
+                    resp.status_code
+                ))
+            }
+            Ok(None) => return Err("no response".into()),
+            Err(e) => return Err(e),
+        };
+        body["ratings"]["value"] = serde_json::json!((rating * 10.0).round() / 10.0);
         match lidarr_send(cfg, "PUT", url, body.to_string().into_bytes()) {
             Ok(Some(resp)) if resp.status_code < 300 => Ok(()),
             Ok(Some(resp)) => Err(format!("Lidarr setRating returned HTTP {}", resp.status_code)),
@@ -637,9 +652,13 @@ pub mod host_lidarr {
             Some(id) => id,
             None => return Ok(None),
         };
-        let body = serde_json::json!({
-            "ratings": { "value": (rating * 10.0).round() / 10.0 }
-        });
+        // Full resource (already in hand from the list GET above): PUT expects
+        // the whole track — partial {"ratings":...} bodies are rejected
+        // (observed live as HTTP 405/409).
+        let mut body = track
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({ "id": track_id }));
+        body["ratings"]["value"] = serde_json::json!((rating * 10.0).round() / 10.0);
         let put_url = format!("{base}/api/v1/track/{track_id}");
         match lidarr_send(cfg, "PUT", put_url, body.to_string().into_bytes()) {
             Ok(Some(resp)) if resp.status_code < 300 => Ok(Some(track_id)),

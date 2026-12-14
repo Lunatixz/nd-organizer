@@ -2,10 +2,12 @@
 
 Read `AGENTS.md` first (repo rules: scope = this repo + 5 sidecar dirs only — `acoustid/ webhook/ proxy/ mysql/ essentia/`; Navidrome = logs + plugin config edits only, NEVER Navidrome's own code), then **this file** → `task_plan.md` (phase detail) → `findings.md` (audit detail) → `progress.md` (session log).
 
-## 2026-12-14 session (v3.1.10 + v3.1.11, both pushed)
+## 2026-12-14 session (v3.1.10 → v3.1.12, all pushed)
 - **v3.1.10 (`bee2be1`)**: artist-name render pollution fix — `strip_render_artifacts` + `repair_artist` (year-gated so Sum 41/Maroon 5/The 1975/blink-182/2 Chainz safe) applied in `tags_from_filename`, `parse_file_artist`, `build_group_plan`, `build_plan`, `singles_target`, `plan_singles_step`, force-fingerprint writeback. Fixes `Olivia Rodrigo Singles (1994) 03/Singles` artist folders (Lidarr file format `{artist} {album} ({year}) {track} - {title}` re-ingested as artist when tags empty). 126 tests.
 - **v3.1.11**: (1) plan_singles pre-arm — successor task enqueued BEFORE the cross-device apply, queue trimmed only after (no more stranded singles on 30s deadline deaths); (2) duplicate rule per spec — same song/album/track now routes EXTRA copies (incl. different sizes) to Singles, winner = largest file (was: different-size pairs stayed and collided on the target name); (3) mood write path (queue #3) — new `write_essentia_moods` (budget-capped, own `essentia-mood:` KV key so it can't poison the genre cache, `mood_present` fetch gate) wired into plan_enrich + meta_refresh when genreSource != essentia; AudioMuse doesn't expose per-track mood so this is the only writer; (4) G9 visibility log for null-tag index entries; (5) removed dead `_check_order.py`/`_trace_scan.py`.
 - Live checks: `librefm_user/password` ARE read now (favorites.rs:243-253) → old R10 stale; `enrich.stash.1/2` gone (old #7 resolved); genreSource=musicbrainz (mood gap was real).
+- **v3.1.12**: (1) **librefmSessionKey wiring** — config field (decl/default/CONFIG_KEYS/parse/test + manifest schema+uiSchema), `favorites.rs session()` and webhook `as_session()` use it directly (skips Libre.fm's broken getMobileSession); stale scrobble_provider doc fixed. Fresh `auth.getToken` obtained (16:18Z) — **awaiting user browser approval** (URL in session); after approval run auth.getSession and PUT `librefmSessionKey`. (2) **Lidarr setRating 405/409** → full-resource PUT: album = GET→inject `ratings.value`→PUT; track = PUT the full list resource (partial `{"ratings"}` bodies rejected; also can't wipe sibling fields). Live verify BLOCKED: Lidarr itself 500s on `GET /api/v1/album` ("Sequence contains more than one matching element" at `AlbumResourceMapper.ToResource` line51 — duplicate-data bug in THEIR db) and is importing 30,483 files.
+- **Portainer MCP (global, lean)**: stdio server `~/.gemini/config/mcp/portainer.py` (tools: ps/inspect/logs/exec, all output ≤4000 chars) registered in `~/.gemini/config/mcp_config.json` with key `ptr_5cXp…` — replaces the dead `uv --with portainer-mcp` entry (that package never loaded). Smoke-tested: ps=52 containers, exec works. **Tools appear next session** (MCP loads at session start).
 - **Deployed**: .ndp built + copied to `\\192.168.0.21\opt\navidrome\data\plugins\` (rescan + re-enable pending user).
 
 > Prior HANDOFF.md (2026-12-13) superseded — recover with `git show c795bde:HANDOFF.md`.
@@ -47,14 +49,14 @@ Probe rounds + today's run (`fm_oauth_test.py` in Temp) establish:
 - Probe script: `C:\Users\kgrae\AppData\Local\Temp\opencode\fm_oauth_test.py` (pulls config live, signed POST, 12s spacing).
 
 ## Open work queue (code fixes — gates → commit → push each)
-1. **Libre session-key wiring** (above) + favorites-sync verify. Then user-facing "missing files resolved" confirmation.
+1. **Libre session-key**: CODE DONE (v3.1.12) — remaining: user approves the browser URL (token `929671ee70dc87ad2fad7cfc7b929dcd`, key `c55d14bb…`, approve at `https://libre.fm/api/auth?api_key=c55d14bb5a92a23c5909718b5bcd3079&cb=https://libre.fm/`), then `auth.getSession {token}` → PUT `librefmSessionKey` → verify favorites sync + webhook /history push.
 2. **Star ratings re-push**: Dec-7 rebuild wiped Navidrome-side ratings while `star.pub` KV markers persist → differ-check blocks re-push. Need a re-push policy (clear markers on rebuild-detect or force once). min-samples=3 also gates new plays.
 3. ~~Mood write path~~ **DONE v3.1.11** (`write_essentia_moods` in plan_enrich + meta_refresh).
 4. ~~Matching rule 4 inverted~~ **DONE v3.1.11** (different-size extras → singles, winner = largest).
 5. **Cleanup infinite re-walk loop**: watch — cleanup.stack.1/2 both mid-walk live (8KB/6KB); post_group resume + pre-arm landed, verify stacks drain instead of re-growing.
 6. ~~plan_singles 30s deadline deaths~~ **DONE v3.1.11** (pre-arm before apply, queue trimmed after).
 7. ~~lib1 enrich.stash.1 stuck~~ **RESOLVED** (stash keys gone live 12-14).
-8. **Lidarr setRating 405/409.**
+8. **Lidarr setRating**: CODE DONE (v3.1.12 full-resource PUT) — live verify blocked by Lidarr's own `/album` 500 (duplicate data in AlbumResourceMapper) + 30k-file import; re-probe after import settles.
 9. User decisions pending: **last.fm Pro key or drop lastfm from historySyncSources**; **listenbrainzScrobble offer**.
 10. Residuals in task_plan: G2/G7/G8/G9 (G9 now has visibility log), Phase 4 acoustic-coverage verify, F1 rename-on-title-write (self-heals at next plan_move while enableLibraryRename+force are on), Phase 7 live-verify (ratings dashboard count, holiday titles flowing, Lidarr activation log line).
 

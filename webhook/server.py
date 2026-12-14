@@ -1553,6 +1553,13 @@ def as_session(provider):
     if provider in _as_sessions:
         return _as_sessions[provider]
     cfg = plugin_config() or {}
+    # OAuth-approved Libre.fm key (librefmSessionKey): getMobileSession is
+    # broken server-side on Libre.fm (pylast #168) — use the key directly.
+    if provider == "librefm":
+        sk = str(cfg.get("librefmSessionKey") or "").strip()
+        if sk:
+            _as_sessions[provider] = sk
+            return sk
     user = str(cfg.get("librefmUser" if provider == "librefm" else "lastfmUser") or "") \
         or str(cfg.get("lastfmUser") or "")
     password = str(cfg.get("librefmPassword") or "") if provider == "librefm" else ""

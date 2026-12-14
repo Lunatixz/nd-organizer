@@ -2,7 +2,7 @@
   "id": "nd-organizer",
   "name": "Music Organizer",
   "author": "nd-organizer",
-  "version": "3.1.11",
+  "version": "3.1.12",
   "description": "Organizes your Navidrome library: classifies albums (Soundtrack > Various Artists > Singles > Normal) and renames folders/files to your schemas, preserving live/bootleg recordings. Refreshes tags + artwork from MusicBrainz, Cover Art Archive, iTunes and Last.fm; reads/writes Kodi NFO sidecars; verifies identity (AcoustID fingerprint + tags + names) before writing. Integrates with Lidarr (metadata, naming schema, force-search incomplete albums) and AudioMuse-AI (acoustic tags, re-sync). Dry-run default, change history with rollback, metadata backups, reports + status feed (log webhook). Runs in idle-only batches and rescans Navidrome after moves so playback never hits stale files.",
   "website": "https://github.com/Lunatixz/nd-organizer",
   "permissions": {
@@ -684,6 +684,15 @@
             "format": "password"
           },
           "description": "Secret paired with the Libre.fm API key above; required to authenticate the session and mirror plays to Libre.fm. Falls back to the Last.fm API secret when empty."
+        },
+        "librefmSessionKey": {
+          "type": "string",
+          "title": "Libre.fm session key (OAuth)",
+          "default": "",
+          "options": {
+            "format": "password"
+          },
+          "description": "Approved Libre.fm session key. When set, favorites sync and scrobbling use it directly and skip password login (Libre.fm's getMobileSession is broken server-side). Obtain via the OAuth flow: auth.getToken, approve at libre.fm/api/auth?api_key=... in a browser, then auth.getSession with the authorized token."
         },
         "historySyncEnabled": {
           "type": "boolean",
@@ -1764,6 +1773,13 @@
             {
               "type": "Control",
               "scope": "#/properties/librefmApiSecret",
+              "options": {
+                "format": "password"
+              }
+            },
+            {
+              "type": "Control",
+              "scope": "#/properties/librefmSessionKey",
               "options": {
                 "format": "password"
               }

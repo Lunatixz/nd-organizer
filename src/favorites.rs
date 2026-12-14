@@ -377,6 +377,16 @@ pub mod host_favorites {
     /// account lockout). While throttled it returns the last recorded error.
     pub(crate) fn session(cfg: &Config) -> Result<String, String> {
         let pname = provider_name(cfg);
+        // OAuth-approved key (librefmSessionKey) wins over password login:
+        // Libre.fm's getMobileSession is broken server-side (pylast #168), so
+        // a key obtained via auth.getToken -> browser approve -> auth.getSession
+        // is used directly (and refreshes the per-provider KV slot).
+        if cfg.scrobble_provider == "librefm" && !cfg.librefm_session_key.trim().is_empty() {
+            let key = cfg.librefm_session_key.trim().to_string();
+            let _ = crate::store::kv()
+                .set(&format!("lastfm.sk.{}", cfg.scrobble_provider), key.clone().into_bytes());
+            return Ok(key);
+        }
         // Per-provider slot: a cached Last.fm session is useless (and rejected)
         // against Libre.fm, so switching providers must force a fresh auth.
         let sk_key = format!("lastfm.sk.{}", cfg.scrobble_provider);
