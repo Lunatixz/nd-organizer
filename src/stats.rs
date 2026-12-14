@@ -1554,6 +1554,143 @@ pub mod host_stats {
         crate::wasm::log_info(&format!("essentia genres: wrote {written}/{total} tracks"));
         written
     }
+
+    /// Fetch ONLY mood predictions for tracks whose MOOD tag is still empty.
+    /// With genreSource != "essentia" write_essentia_genres never runs, and
+    /// the AudioMuse API doesn't expose per-track mood — without this the
+    /// sidecar's mood prediction never reaches any file (HANDOFF gap #3).
+    /// Uses its own KV key ("essentia-mood:") so a moods-only response can
+    /// never poison the genre cache (and vice versa). `budget_ms` bounds the
+    /// WHOLE call; already-tagged files are skipped before any network use.
+    /// Returns the count of files whose MOOD tag was written.
+    pub fn write_essentia_moods(
+        cfg: &crate::config::Config,
+        library_id: i32,
+        files: &[(String, crate::tags::TrackTags)],
+        fin: &std::collections::HashMap<String, std::path::PathBuf>,
+        budget_ms: i32,
+    ) -> usize {
+        let base = cfg.essentia_url.trim().trim_end_matches('/');
+        if base.is_empty() {
+            return 0;
+        }
+        let started = std::time::Instant::now();
+        let budget = std::time::Duration::from_millis(budget_ms.max(0) as u64);
+        let mut written = 0usize;
+        for (rel, _ft) in files {
+            if started.elapsed() >= budget {
+                break;
+            }
+            let Some(abs) = fin.get(rel) else { continue };
+            if crate::tags::mood_present(abs) {
+                continue;
+            }
+            let path_str = crate::scan::sidecar_path(library_id, abs);
+            let cache_key = format!("essentia-mood:{}", path_str);
+            let mut val: Option<serde_json::Value> = crate::store::kv()
+                .get(&cache_key)
+                .ok()
+                .flatten()
+                .and_then(|v| serde_json::from_slice(&v).ok());
+            if val.is_none() {
+                let remaining = budget.saturating_sub(started.elapsed());
+                if remaining < std::time::Duration::from_millis(2_000) {
+                    break;
+                }
+                let body = serde_json::json!({
+                    "path": &path_str,
+                    "genres": false,
+                    "moods": true,
+                    "structure": false,
+                    "chroma": false,
+                    "bpm": false,
+                });
+                let mut headers = std::collections::HashMap::new();
+                headers.insert("Content-Type".into(), "application/json".into());
+                let req = host::http::HTTPRequest {
+                    method: "POST".into(),
+                    url: format!("{base}/analyze"),
+                    headers,
+                    no_follow_redirects: false,
+                    body: body.to_string().into_bytes(),
+                    timeout_ms: remaining.as_millis().min(8_000) as i32,
+                };
+                match host::http::send(req) {
+                    Ok(Some(resp)) if resp.status_code == 200 => {
+                        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&resp.body) {
+                            let _ = crate::store::kv().set_with_ttl(
+                                &cache_key,
+                                serde_json::to_vec(&v).unwrap_or_default(),
+                                7 * 24 * 3600,
+                            );
+                            val = Some(v);
+                        }
+                    }
+                    Ok(Some(resp)) => {
+                        crate::wasm::log_warn(&format!(
+                            "essentia moods: HTTP {} for {}",
+                            resp.status_code,
+                            abs.file_name().unwrap_or_default().to_string_lossy()
+                        ));
+                    }
+                    Ok(None) => {
+                        crate::wasm::log_warn(&format!(
+                            "essentia moods: no response for {}",
+                            abs.file_name().unwrap_or_default().to_string_lossy()
+                        ));
+                    }
+                    Err(e) => {
+                        crate::wasm::log_warn(&format!(
+                            "essentia moods: request failed for {}: {e}",
+                            abs.file_name().unwrap_or_default().to_string_lossy()
+                        ));
+                    }
+                }
+            }
+            if let Some(v) = val {
+                if write_mood_if_empty(abs, &v) {
+                    written += 1;
+                }
+            }
+        }
+        if written > 0 {
+            crate::wasm::log_info(&format!("essentia moods: wrote {written} track(s)"));
+        }
+        written
+    }
+}
+
+/// Join Essentia's top mood predictions into a tag value ("calm; happy"),
+/// or None when the response carries no usable mood.
+fn mood_str_from(data: &serde_json::Value) -> Option<String> {
+    let moods = data.get("moods").and_then(|m| m.as_array())?;
+    let s: String = moods
+        .iter()
+        .filter_map(|m| m.get("name").and_then(|n| n.as_str()))
+        .filter(|n| !n.is_empty())
+        .collect::<Vec<_>>()
+        .join("; ");
+    (!s.is_empty()).then_some(s)
+}
+
+/// Write a mood value into the file's MOOD tag when the tag is still empty
+/// (never overwrites AudioMuse's mood). Returns true when the tag changed.
+fn write_mood_if_empty(path: &std::path::Path, data: &serde_json::Value) -> bool {
+    use lofty::prelude::*;
+    let Some(mood_str) = mood_str_from(data) else { return false };
+    let Ok(mut tagged) = lofty::read_from_path(path) else {
+        return false;
+    };
+    let Some(primary) = tagged.primary_tag() else { return false };
+    let mut tag = primary.to_owned();
+    if !crate::tags::get_str_any(&tag, &[ItemKey::Mood]).is_empty() {
+        return false;
+    }
+    if !crate::tags::insert_text_any(&mut tag, &[ItemKey::Mood], &mood_str) {
+        return false;
+    }
+    let _ = tagged.insert_tag(tag);
+    crate::tags::save_tagged_atomic(&tagged, path).is_ok()
 }
 
 /// Write Essentia-predicted genres and mood to a file's tags. Returns true
@@ -1584,20 +1721,12 @@ fn write_essentia_tags(path: &std::path::Path, data: &serde_json::Value, overwri
         }
     }
     // Mood: only set when empty (don't overwrite AudioMuse's mood).
-    if let Some(moods) = data.get("moods").and_then(|m| m.as_array()) {
-        let mood_str: String = moods
-            .iter()
-            .filter_map(|m| m.get("name").and_then(|n| n.as_str()))
-            .filter(|n| !n.is_empty())
-            .collect::<Vec<_>>()
-            .join("; ");
-        if !mood_str.is_empty() {
-            // ItemKey::Mood (TMOO/MOOD); Unknown("MOOD") never mapped and the
-            // checked insert silently rejected it.
-            let existing = crate::tags::get_str_any(&tag, &[ItemKey::Mood]);
-            if existing.is_empty() {
-                changed |= crate::tags::insert_text_any(&mut tag, &[ItemKey::Mood], &mood_str);
-            }
+    if let Some(mood_str) = mood_str_from(data) {
+        // ItemKey::Mood (TMOO/MOOD); Unknown("MOOD") never mapped and the
+        // checked insert silently rejected it.
+        let existing = crate::tags::get_str_any(&tag, &[ItemKey::Mood]);
+        if existing.is_empty() {
+            changed |= crate::tags::insert_text_any(&mut tag, &[ItemKey::Mood], &mood_str);
         }
     }
     // BPM: write as "BPM" tag when present.

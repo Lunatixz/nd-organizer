@@ -509,6 +509,18 @@ fn replaygain_in_tag(tag: &Tag) -> bool {
     !get_str_any(tag, &[ItemKey::ReplayGainTrackGain]).is_empty()
 }
 
+/// True when the file already carries a non-empty MOOD tag — the fetch gate
+/// for the mood-fill path (skip the sidecar call entirely when present).
+pub fn mood_present(path: &Path) -> bool {
+    let Ok(tagged) = lofty::read_from_path(path) else {
+        return false;
+    };
+    tagged
+        .primary_tag()
+        .map(|t| !get_str_any(t, &[ItemKey::Mood]).is_empty())
+        .unwrap_or(false)
+}
+
 /// Verify-first gate: true when any AudioMuse acoustic marker (BPM / key /
 /// mood / energy) is missing from the file. Refresh cycles only ask the
 /// network for files that actually have gaps; the AudioMuse 7d KV cache

@@ -1775,6 +1775,7 @@ pub fn group_step(cfg: &Config, library_id: i32) -> Result<(usize, usize), Strin
     // the rest of the 24s budget before the 30s host deadline.
     let time_budget = std::time::Duration::from_secs(10);
     let mut entries: Vec<(String, TrackTags)> = Vec::new();
+    let mut null_tags = 0usize;
     // ponytail: 500 KV reads per chunk → slow in WASM. 50 keeps each chunk under budget.
     let batch_size = 50;
     let mut hit_budget = false;
@@ -1803,6 +1804,8 @@ pub fn group_step(cfg: &Config, library_id: i32) -> Result<(usize, usize), Strin
                     if let Some(v) = values.get(&key) {
                         if let Some(t) = parse_file_tags(v) {
                             entries.push((rel.clone(), t));
+                        } else {
+                            null_tags += 1;
                         }
                     }
                 }
@@ -1821,6 +1824,15 @@ pub fn group_step(cfg: &Config, library_id: i32) -> Result<(usize, usize), Strin
                 cursor, file_list.len(), since(scan_start)
             ));
         }
+    }
+
+    // Visibility for the null-tag corpus (G9): these files are skipped by
+    // grouping until a re-index fills their tags (parseFilenames on keeps
+    // this near-zero; without the log the drop was invisible).
+    if null_tags > 0 {
+        crate::wasm::log_info(&format!(
+            "group_step: {null_tags} index entr(ies) with null tags skipped (re-index will fill)"
+        ));
     }
 
     // If we hit the time budget, save remaining list and re-enqueue.
@@ -2193,6 +2205,12 @@ pub fn plan_singles_step(cfg: &Config, library_id: i32) -> Result<(usize, usize)
             sidecars,
         });
     }
+    // Arm the successor BEFORE the apply: cross-device copies (/unsorted ->
+    // /music) can blow the 30s host deadline, and a death mid-apply must not
+    // strand the queue (same pattern as the cleanup pre-arm). The queue is
+    // left intact here — already-moved files are consumed via !exists on the
+    // next run — and trimmed only after the apply returns.
+    crate::wasm::enqueue_singles_task(library_id)?;
     let moved = if cfg.mode == crate::config::Mode::Apply {
         if let Err(e) = crate::organizer::apply_group_plan_to(&root, &dest_root, &plan, cfg) {
             crate::wasm::log_warn(&format!("plan_singles: {e}"));
@@ -2212,7 +2230,6 @@ pub fn plan_singles_step(cfg: &Config, library_id: i32) -> Result<(usize, usize)
         crate::store::kv()
             .set(&key, serde_json::to_vec(&remaining).unwrap_or_default())
             .map_err(|e| format!("plan_singles queue save: {e}"))?;
-        crate::wasm::enqueue_singles_task(library_id)?;
     }
     crate::wasm::log_info(&format!(
         "plan_singles: {moved} file(s) routed to Singles, {} queued",
@@ -3063,6 +3080,7 @@ pub fn plan_enrich_step(
     if !cfg.genre_source.is_empty() { enrichments.push("genre"); }
     if cfg.write_acoustic_tags && !cfg.audiomuse_url.trim().is_empty() { enrichments.push("acoustic-tags"); }
     if cfg.genre_source == "essentia" && !cfg.essentia_url.trim().is_empty() { enrichments.push("essentia-genres"); }
+    if cfg.genre_source != "essentia" && !cfg.essentia_url.trim().is_empty() { enrichments.push("essentia-moods"); }
     if cfg.lidarr_mode == crate::config::LidarrMode::MetadataPlusRescan && !cfg.lidarr_url.trim().is_empty() { enrichments.push("lidarr-refresh"); }
     if cfg.scan_after_tag_write { enrichments.push("navidrome-rescan"); }
     if cfg.write_nfo { enrichments.push("nfo"); }
@@ -3579,6 +3597,23 @@ pub fn plan_enrich_step(
                     actions.push(serde_json::json!({
                         "ts": crate::state::now_ts(),
                         "text": format!("essentia genres: {n} track(s) tagged"),
+                    }));
+                }
+            }
+            // Mood fallback: with genreSource != essentia the block above
+            // never runs, and AudioMuse doesn't expose per-track mood —
+            // without this the sidecar's mood prediction never reaches any
+            // file (HANDOFF gap #3). write_essentia_moods is budget-capped
+            // and skips files whose MOOD tag is already present.
+            if cfg.genre_source != "essentia"
+                && !cfg.essentia_url.trim().is_empty()
+                && remain_ms(enrich_start, task_budget) >= 9_000
+            {
+                let n = crate::stats::host_stats::write_essentia_moods(cfg, library_id, &files, &fin, 20_000);
+                if n > 0 {
+                    actions.push(serde_json::json!({
+                        "ts": crate::state::now_ts(),
+                        "text": format!("essentia moods: {n} track(s) tagged"),
                     }));
                 }
             }
@@ -4262,6 +4297,29 @@ pub fn meta_refresh_step(cfg: &Config, library_id: i32) -> Result<String, String
                 let mut fin1 = std::collections::HashMap::new();
                 fin1.insert(rel.clone(), abs.clone());
                 if crate::stats::host_stats::write_essentia_genres(
+                    cfg,
+                    library_id,
+                    &files1,
+                    &fin1,
+                    cap_ms(start, budget, 8_000),
+                ) > 0
+                {
+                    changed = true;
+                }
+            }
+
+            // Mood fallback (genreSource != essentia): AudioMuse doesn't
+            // expose per-track mood, so this is the only writer. Budget-capped
+            // + skips files whose MOOD tag is already present.
+            if cfg.genre_source != "essentia"
+                && !cfg.essentia_url.trim().is_empty()
+                && !past(start, budget)
+                && remain_ms(start, budget) >= 9_000
+            {
+                let files1 = vec![(rel.clone(), cur.clone())];
+                let mut fin1 = std::collections::HashMap::new();
+                fin1.insert(rel.clone(), abs.clone());
+                if crate::stats::host_stats::write_essentia_moods(
                     cfg,
                     library_id,
                     &files1,

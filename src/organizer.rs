@@ -1728,17 +1728,18 @@ pub fn build_group_plan(
         if idxs.len() < 2 {
             continue;
         }
-        // Confirm identical content by file size; different sizes = different
-        // quality/version, so keep both.
-        let s0 = file_size(root.join(&files[idxs[0]].0));
-        if !idxs
+        // Same song/album/track: keep the BEST copy in the album and route
+        // every other copy to Singles — including different-quality copies
+        // (different sizes), which used to stay behind and collide on the
+        // target filename (spec: extras go to singles either way). Winner =
+        // largest file (best quality); equal sizes keep the first.
+        let mut sized: Vec<(u64, usize)> = idxs
             .iter()
-            .all(|&i| file_size(root.join(&files[i].0)) == s0)
-        {
-            continue;
-        }
-        let winner = idxs[0];
-        for &i in &idxs[1..] {
+            .map(|&i| (file_size(root.join(&files[i].0)), i))
+            .collect();
+        sized.sort_by_key(|&(size, _)| std::cmp::Reverse(size));
+        let winner = sized[0].1;
+        for &(_, i) in &sized[1..] {
             skip.insert(i);
             let loser_rel = files[i].0.clone();
             let loser = &files[i].1;
@@ -3683,13 +3684,14 @@ mod tests {
     }
 
     #[test]
-    fn different_sizes_are_not_confirmed_duplicates() {
+    fn different_sizes_route_extra_copies_to_singles() {
         use crate::tags::TrackTags;
         let root = std::env::temp_dir().join(format!("nd-organizer-ndupe-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("A")).unwrap();
         fs::create_dir_all(root.join("B")).unwrap();
-        // Same track, same album, but DIFFERENT sizes (e.g. different quality).
+        // Same track, same album, but DIFFERENT sizes (e.g. different quality):
+        // the larger copy stays in the album, the smaller one goes to Singles.
         fs::write(root.join("A/03 - Song.flac"), b"small").unwrap();
         fs::write(root.join("B/03 - Song.flac"), b"large-bytes-here").unwrap();
         let t1 = TrackTags {
@@ -3704,14 +3706,17 @@ mod tests {
             ("B/03 - Song.flac".to_string(), t1),
         ];
         let plan = build_group_plan(&root, &Config::default(), &files, "Album", "", None, "", None);
-        assert!(
-            plan.duplicates.is_empty(),
-            "not 100% same -> not a confirmed duplicate"
-        );
-        // They still share a target filename, so one moves and the other is
-        // reported as a name collision (not silently overwritten).
+        // Spec: extra copies of the same song route to Singles even when the
+        // sizes differ (they used to stay behind and collide on the target
+        // filename instead).
+        assert_eq!(plan.duplicates.len(), 1, "extra copy routes to singles");
+        assert_eq!(plan.duplicates[0].loser, "A/03 - Song.flac");
+        assert!(plan.duplicates[0].winner.ends_with("B/03 - Song.flac"));
+        // Winner moves to the album target; loser gets its own singles name —
+        // no target collision remains.
         assert_eq!(plan.moves.len(), 1);
-        assert_eq!(plan.skipped.len(), 1);
+        assert_eq!(plan.moves[0].from, "B/03 - Song.flac");
+        assert!(plan.skipped.is_empty(), "{:?}", plan.skipped);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -3849,8 +3854,10 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("A")).unwrap();
         fs::create_dir_all(root.join("B")).unwrap();
-        // Same rendered name, different sizes → not a confirmed duplicate,
-        // but both are leftovers with identical target names.
+        // Same rendered name, different sizes: the duplicate rule now routes
+        // the smaller copy to Singles first, and the larger copy is a leftover
+        // (not on the tracklist) that also lands in Singles — both end up
+        // there without ever colliding on one target name.
         fs::write(root.join("A/01 - Alpha.flac"), b"a").unwrap();
         fs::write(root.join("B/02 - Beta.flac"), b"bb").unwrap();
         fs::write(root.join("A/03 - Gamma.flac"), b"xx").unwrap();
@@ -3873,16 +3880,26 @@ mod tests {
             MbTrack { title: "Beta".into(), number: Some(2), ..Default::default() },
         ];
         let plan = build_group_plan(&root, &Config::default(), &files, "A", "", None, "", Some(&tracks));
-        assert_eq!(plan.leftovers.len(), 2, "{:?}", plan.leftovers);
-        assert!(plan.duplicates.is_empty(), "different sizes");
+        // Duplicate rule fires first (same album/title/track, different
+        // sizes): smaller copy A is the duplicate loser, larger copy B is the
+        // only leftover (not on the MB tracklist).
+        assert_eq!(plan.duplicates.len(), 1, "{:?}", plan.duplicates);
+        assert_eq!(plan.duplicates[0].loser, "A/03 - Gamma.flac");
+        assert_eq!(plan.leftovers.len(), 1, "{:?}", plan.leftovers);
+        assert_eq!(plan.leftovers[0], "B/03 - Gamma.flac");
+        // Both end in Singles: the duplicate claims the clean name first, the
+        // leftover gets the disambiguated one — no collision either way.
+        assert_eq!(
+            plan.duplicates[0].target,
+            "Artist/Singles/Artist Album 03 - Gamma.flac"
+        );
         let tos: Vec<&str> = plan
             .moves
             .iter()
             .filter(|m| m.to.contains("/Singles/"))
             .map(|m| m.to.as_str())
             .collect();
-        assert_eq!(tos[0], "Artist/Singles/Artist Album 03 - Gamma.flac");
-        assert_eq!(tos[1], "Artist/Singles/Artist Album 03 - Gamma (from Album).flac");
+        assert_eq!(tos, vec!["Artist/Singles/Artist Album 03 - Gamma (from Album).flac"]);
         let _ = fs::remove_dir_all(&root);
     }
 
