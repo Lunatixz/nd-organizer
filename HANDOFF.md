@@ -57,7 +57,7 @@ Probe rounds + today's run (`fm_oauth_test.py` in Temp) establish:
 6. ~~plan_singles 30s deadline deaths~~ **DONE v3.1.11** (pre-arm before apply, queue trimmed after).
 7. ~~lib1 enrich.stash.1 stuck~~ **RESOLVED** (stash keys gone live 12-14).
 8. **Lidarr setRating**: CODE DONE (v3.1.12 full-resource PUT) — live verify blocked by Lidarr's own `/album` 500 (duplicate data in AlbumResourceMapper) + 30k-file import; re-probe after import settles.
-9. User decisions pending: **last.fm Pro key or drop lastfm from historySyncSources**; **listenbrainzScrobble offer**.
+9. ~~User decisions pending: last.fm Pro key or drop lastfm from historySyncSources~~ **RESOLVED 12-14: user will not pay for Last.fm Pro** — multi-scrobbler's Last.fm SOURCE disabled (`enable:false`, backup `config.json.bak-prelfmsourcedisabled`); Last.fm CLIENT kept (free scrobbling works). Note: nd-organizer's own `lastfm` historySync pull is Pro-gated too — keep `lastfm` out of `historySyncSources` (default already includes it — consider trimming to `librefm,listenbrainz`). **listenbrainzScrobble offer** still open.
 10. Residuals in task_plan: G2/G7/G8/G9 (G9 now has visibility log), Phase 4 acoustic-coverage verify, F1 rename-on-title-write (self-heals at next plan_move while enableLibraryRename+force are on), Phase 7 live-verify (ratings dashboard count, holiday titles flowing, Lidarr activation log line).
 
 ## Key environment cheat-sheet
