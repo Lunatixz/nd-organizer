@@ -1969,8 +1969,19 @@ pub fn group_step(cfg: &Config, library_id: i32) -> Result<(usize, usize), Strin
                     if !cur_aa.trim().is_empty() && !crate::tags::is_unknown_artist(&cur_aa) {
                         return None;
                     }
-                    let name = g.first().map(|r| r.rsplit('/').next().unwrap_or(r))?;
-                    crate::organizer::parse_file_artist(name)
+                    let rel0 = g.first()?;
+                    let name = rel0.rsplit('/').next().unwrap_or(rel0);
+                    let hint = rel0
+                        .rsplit_once('/')
+                        .map(|(d, _)| d.rsplit('/').next().unwrap_or(d))
+                        .unwrap_or("");
+                    // Repair re-parsed render pollution before this name is
+                    // written into the file's album_artist tag.
+                    Some(crate::organizer::repair_artist(
+                        &crate::organizer::parse_file_artist(name)?,
+                        "",
+                        hint,
+                    ))
                 },
             );
             let Some(new_aa) = new_aa else {
@@ -2150,7 +2161,13 @@ pub fn plan_singles_step(cfg: &Config, library_id: i32) -> Result<(usize, usize)
         // without moving (same-library only; cross-library still owes the
         // move to dest). Files under Various Artists/Singles do NOT count:
         // singles are re-filed under an artist, never left in VA.
-        let artist = crate::organizer::singles_artist(&[&t.album_artist, &t.artist]);
+        let hint = rel
+            .rsplit_once('/')
+            .map(|(d, _)| d.rsplit('/').next().unwrap_or(d))
+            .unwrap_or("");
+        let aa = crate::organizer::repair_artist(&t.album_artist, &t.album, hint);
+        let ta = crate::organizer::repair_artist(&t.artist, &t.album, hint);
+        let artist = crate::organizer::singles_artist(&[&aa, &ta]);
         if dest_root == root && rel.starts_with(&format!("{artist}/{}/", cfg.singles_folder)) {
             continue;
         }

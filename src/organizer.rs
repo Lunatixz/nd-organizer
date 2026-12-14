@@ -203,6 +203,128 @@ pub fn is_audio(name: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// True when `s` contains a parenthesised year group like " (1994)".
+fn has_year_group(s: &str) -> bool {
+    let b = s.as_bytes();
+    (0..b.len().saturating_sub(6)).any(|i| {
+        b[i] == b' '
+            && b[i + 1] == b'('
+            && (b[i + 2] == b'1' || b[i + 2] == b'2')
+            && b[i + 3..i + 6].iter().all(|c| c.is_ascii_digit())
+            && b[i + 6] == b')'
+    })
+}
+
+/// Strip artifacts the Lidarr file/folder formats embed when one of our own
+/// rendered names ("Olivia Rodrigo Singles (1994) 03 - Good 4 U") is later
+/// re-parsed as an artist: a leading track marker ("02. Tina Turner") and —
+/// only when the string carries a " (YYYY)" year group — trailing track
+/// numbers ("03") and the year groups themselves. The year gate keeps real
+/// names ("Sum 41", "Maroon 5", "The 1975", "blink-182") untouched.
+pub(crate) fn strip_render_artifacts(s: &str) -> String {
+    let orig = s.trim();
+    if orig.is_empty() {
+        return String::new();
+    }
+    let mut out = orig.to_string();
+    // Leading track marker: digits followed by '.' or '_' ("02. Tina").
+    // Space-separated ("2 Chainz", "3 Doors Down") and glued ("2Pac") forms
+    // are real artist names and stay.
+    let lead = out.chars().take_while(|c| c.is_ascii_digit()).count();
+    if (1..=3).contains(&lead) {
+        let rest = &out[lead..];
+        if let Some(tail) = rest.strip_prefix(['.', '_']) {
+            let candidate = tail.trim_start();
+            if !candidate.is_empty() && !candidate.starts_with(|c: char| c.is_ascii_digit()) {
+                out = candidate.to_string();
+            }
+        }
+    }
+    if !has_year_group(&out) {
+        return out;
+    }
+    loop {
+        let before = out.clone();
+        // Trailing " (YYYY)" year group.
+        if out.ends_with(')') {
+            if let Some(idx) = out.rfind(" (") {
+                let inner = &out[idx + 2..out.len() - 1];
+                if inner.len() == 4 && inner.bytes().all(|c| c.is_ascii_digit()) {
+                    out.truncate(idx);
+                    out = out.trim_end().to_string();
+                }
+            }
+        }
+        // Trailing track number " 03" (space-separated so the digits can't
+        // belong to the artist's own name).
+        let t = out.trim_end();
+        let digits = t.chars().rev().take_while(|c| c.is_ascii_digit()).count();
+        if (1..=3).contains(&digits) {
+            let cut = &t[..t.len() - digits];
+            if cut.ends_with(' ') {
+                out = cut.trim_end().to_string();
+            }
+        }
+        if out == before {
+            break;
+        }
+    }
+    out
+}
+
+/// Repair an artist candidate polluted by a re-parsed render: strips the
+/// Lidarr-format artifacts (year groups / trailing track numbers / leading
+/// track markers) and any trailing " {album}" or folder-segment suffix the
+/// render embedded — "Olivia Rodrigo Singles (1994) 03" with album "Singles"
+/// (or folder ".../Singles") becomes "Olivia Rodrigo". Never empties the
+/// string, never strips a candidate that equals the album/hint outright, and
+/// leaves placeholder/VA markers alone.
+pub(crate) fn repair_artist(s: &str, album: &str, folder_hint: &str) -> String {
+    let mut out = strip_render_artifacts(s);
+    if out.is_empty() || is_placeholder_album_artist(&out) {
+        return out;
+    }
+    let mut suffixes: Vec<String> = Vec::new();
+    for c in [album, folder_hint] {
+        let c = c.trim();
+        if c.is_empty() {
+            continue;
+        }
+        suffixes.push(c.to_string());
+        let stripped = strip_render_artifacts(c);
+        if stripped != c && !stripped.is_empty() {
+            suffixes.push(stripped);
+        }
+    }
+    for _ in 0..4 {
+        let before = out.clone();
+        for suf in &suffixes {
+            // Needle includes the separating space; the remainder must keep
+            // at least one character ("Singles" never eats "Singles").
+            if out.len() > suf.len() + 1
+                && out
+                    .to_ascii_lowercase()
+                    .ends_with(&format!(" {}", suf.to_ascii_lowercase()))
+            {
+                out = out[..out.len() - suf.len() - 1].trim_end().to_string();
+                break;
+            }
+        }
+        let cleaned = strip_render_artifacts(&out);
+        if cleaned != out {
+            out = cleaned;
+        }
+        if out == before || is_placeholder_album_artist(&out) {
+            break;
+        }
+    }
+    if out.is_empty() {
+        strip_render_artifacts(s)
+    } else {
+        out
+    }
+}
+
 /// Best-effort tags derived from a file's filename when embedded tags are
 /// missing/empty. Handles "01 - Artist - Title.flac", "01 - Title.flac",
 /// "Artist - Title.flac" and plain "Title.flac".
@@ -216,11 +338,17 @@ pub fn tags_from_filename(rel: &str) -> crate::tags::TrackTags {
         .trim();
     let parts: Vec<&str> = stem.split(" - ").map(|p| p.trim()).filter(|p| !p.is_empty()).collect();
     let num = |s: &str| s.trim_start_matches('0').parse::<u32>().ok();
+    // Folder segment: a rendered artist ("... Singles (1994) 03") can be
+    // stripped against it during repair (file sitting in .../Singles/).
+    let hint = rel
+        .rsplit_once('/')
+        .map(|(d, _)| d.rsplit('/').next().unwrap_or(d))
+        .unwrap_or("");
     let mut t = TrackTags { recording: Recording::Studio, ..Default::default() };
     match parts.len() {
         3 => {
             t.track = num(parts[0]);
-            t.artist = parts[1].to_string();
+            t.artist = repair_artist(parts[1], "", hint);
             t.title = parts[2].to_string();
         }
         2 => {
@@ -228,7 +356,7 @@ pub fn tags_from_filename(rel: &str) -> crate::tags::TrackTags {
                 t.track = num(parts[0]);
                 t.title = parts[1].to_string();
             } else {
-                t.artist = parts[0].to_string();
+                t.artist = repair_artist(parts[0], "", hint);
                 t.title = parts[1].to_string();
             }
         }
@@ -854,10 +982,13 @@ pub(crate) fn parse_file_artist(name: &str) -> Option<String> {
             return None;
         }
     }
-    let cut = trimmed
+    let cut_raw = trimmed
         .find(" - ")
         .map(|i| &trimmed[..i])
         .unwrap_or(trimmed);
+    // Re-parsed renders embed album/year/track ("... Singles (1994) 03") —
+    // strip those artifacts before deciding what the artist is.
+    let cut = strip_render_artifacts(cut_raw);
     let words: Vec<&str> = cut.split_whitespace().collect();
     if words.is_empty() {
         return None;
@@ -909,7 +1040,12 @@ pub fn load_tags(album: &mut AlbumDir, root: &Path) {
 pub fn build_plan(album: &AlbumDir, cfg: &Config, root: &Path) -> AlbumPlan {
     let mut album = album.clone();
     load_tags(&mut album, root);
-    let info = album_info_with_nfo(&album, cfg, root);
+    let mut info = album_info_with_nfo(&album, cfg, root);
+    let hint_last = album.dir.rsplit('/').next().unwrap_or("");
+    info.album_artist = repair_artist(&info.album_artist, &info.album, hint_last);
+    for a in &mut info.distinct_artists {
+        *a = repair_artist(a, &info.album, hint_last);
+    }
     let bucket = classify(&info, cfg);
     let first_title = album
         .tracks
@@ -1274,7 +1410,14 @@ pub(crate) fn singles_target(
     album: &str,
     loser_rel: &str,
 ) -> String {
-    let artist_folder = singles_artist(&[album_artist, track_artist]);
+    let hint = loser_rel
+        .rsplit_once('/')
+        .map(|(d, _)| d.rsplit('/').next().unwrap_or(d))
+        .unwrap_or("");
+    let artist_folder = singles_artist(&[
+        &repair_artist(album_artist, album, hint),
+        &repair_artist(track_artist, album, hint),
+    ]);
     let ext = loser_rel
         .rsplit_once('.')
         .map(|(_, e)| e.to_ascii_lowercase())
@@ -1484,6 +1627,15 @@ pub fn build_group_plan(
                 info.year = nfo.effective_year();
             }
         }
+    }
+    // Repair artist names polluted by re-parsed renders: the Lidarr file
+    // format "{albumArtist} {album} ({year}) {track} - {title}" gets
+    // re-ingested as an artist when tags are missing/empty, which then names
+    // the artist folder ("Olivia Rodrigo Singles (1994) 03/Singles").
+    let hint_last = folder_hint.rsplit('/').next().unwrap_or("");
+    info.album_artist = repair_artist(&info.album_artist, &info.album, hint_last);
+    for a in &mut info.distinct_artists {
+        *a = repair_artist(a, &info.album, hint_last);
     }
     let bucket = classify(&info, cfg);
     let first_title = files
@@ -3297,6 +3449,112 @@ mod tests {
             parse_file_artist("Metallica ...And Justice for All 01 - Blackened.flac").as_deref(),
             Some("Metallica")
         );
+    }
+
+    #[test]
+    fn strip_render_artifacts_spares_real_names() {
+        // Rendered-name pollution is stripped...
+        assert_eq!(
+            strip_render_artifacts("Olivia Rodrigo Singles (1994) 03"),
+            "Olivia Rodrigo Singles"
+        );
+        assert_eq!(
+            strip_render_artifacts("02. Tina Turner Singles (1994)"),
+            "Tina Turner Singles"
+        );
+        assert_eq!(
+            strip_render_artifacts("Queen Singles (1992) 07 Singles (1994)"),
+            "Queen Singles (1992) 07 Singles"
+        );
+        // ...but real artist names are never touched.
+        assert_eq!(strip_render_artifacts("Sum 41"), "Sum 41");
+        assert_eq!(strip_render_artifacts("Maroon 5"), "Maroon 5");
+        assert_eq!(strip_render_artifacts("The 1975"), "The 1975");
+        assert_eq!(strip_render_artifacts("blink-182"), "blink-182");
+        assert_eq!(strip_render_artifacts("2 Chainz"), "2 Chainz");
+        assert_eq!(strip_render_artifacts("2Pac"), "2Pac");
+        assert_eq!(strip_render_artifacts("UB40"), "UB40");
+    }
+
+    #[test]
+    fn repair_artist_strips_render_suffixes() {
+        // Album + folder-hint suffixes fall away after artifact stripping.
+        assert_eq!(
+            repair_artist("Olivia Rodrigo Singles (1994) 03", "Singles (1994)", ""),
+            "Olivia Rodrigo"
+        );
+        assert_eq!(
+            repair_artist("Olivia Rodrigo Singles (1994) 03", "", "Singles"),
+            "Olivia Rodrigo"
+        );
+        assert_eq!(
+            repair_artist(
+                "Queen Singles (1992) 07 Singles (1994)",
+                "Singles (1994)",
+                "Singles"
+            ),
+            "Queen"
+        );
+        // Clean artists, equals and placeholders are left alone.
+        assert_eq!(repair_artist("Olivia Rodrigo", "SOUR", "Singles"), "Olivia Rodrigo");
+        assert_eq!(repair_artist("Singles", "Singles", ""), "Singles");
+        assert_eq!(repair_artist("Sum 41", "", ""), "Sum 41");
+        assert_eq!(repair_artist("Various Artists", "Compilation", ""), "Various Artists");
+        assert_eq!(repair_artist("Unknown Artist", "", "Singles"), "Unknown Artist");
+        assert_eq!(repair_artist("", "Singles", "Singles"), "");
+    }
+
+    #[test]
+    fn tags_from_filename_repairs_rendered_artist() {
+        // The live pollution shape: the Lidarr-format file name re-ingested
+        // as artist when tags are missing.
+        let t = tags_from_filename("inbox/Olivia Rodrigo Singles (1994) 03 - Good 4 U.mp3");
+        assert_eq!(t.artist, "Olivia Rodrigo Singles");
+        assert_eq!(t.title, "Good 4 U");
+        // Folder hint strips the album word in the index pass itself.
+        let t = tags_from_filename(
+            "Olivia Rodrigo Singles (1994) 03/Singles/Olivia Rodrigo Singles (1994) 03 - Good 4 U.mp3",
+        );
+        assert_eq!(t.artist, "Olivia Rodrigo");
+        // Ordinary names are untouched.
+        let t = tags_from_filename("01 - Pink Floyd - Breathe.flac");
+        assert_eq!(t.artist, "Pink Floyd");
+        assert_eq!(t.track, Some(1));
+    }
+
+    #[test]
+    fn group_plan_repairs_polluted_artist_to_artist_singles() {
+        let root =
+            std::env::temp_dir().join(format!("nd-organizer-repair-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        // The shape seen live: artist rendered as "Olivia Rodrigo Singles
+        // (1994) 03", file inside .../Singles/ — the plan must route to
+        // Olivia Rodrigo/Singles, not keep the polluted artist folder.
+        fs::create_dir_all(root.join("Olivia Rodrigo Singles (1994) 03/Singles")).unwrap();
+        let files: Vec<(String, TrackTags)> = vec![(
+            "Olivia Rodrigo Singles (1994) 03/Singles/Good 4 U.mp3".to_string(),
+            TrackTags {
+                artist: "Olivia Rodrigo Singles (1994) 03".into(),
+                title: "Good 4 U".into(),
+                ..Default::default()
+            },
+        )];
+        let plan = build_group_plan(
+            &root,
+            &Config::default(),
+            &files,
+            "Olivia Rodrigo Singles (1994) 03/Singles",
+            "",
+            None,
+            "",
+            None,
+        );
+        assert_eq!(
+            plan.target_dir, "Olivia Rodrigo/Singles",
+            "{:?}",
+            plan.target_dir
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
