@@ -387,12 +387,24 @@ fn prune_reports(retention_days: i64) {
     }
 }
 
+const LOG_ROTATE_BYTES: u64 = 25 * 1024 * 1024;
+static LOG_WRITE_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Append a log line to the storage-dir log file (best-effort). The caller also
-/// emits the line to the Navidrome server log via extism.
+/// emits the line to the Navidrome server log via extism. Rotates to `.log.1`
+/// when the log exceeds 25 MB (checked periodically to avoid per-line stat calls).
 pub fn append_log(level: &str, msg: &str) {
     if let Some(dir) = storage_dir() {
         use std::io::Write;
         let path = dir.join("nd-organizer.log");
+        let count = LOG_WRITE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if count.is_multiple_of(1000) {
+            if let Ok(meta) = std::fs::metadata(&path) {
+                if meta.len() >= LOG_ROTATE_BYTES {
+                    let _ = std::fs::rename(&path, dir.join("nd-organizer.log.1"));
+                }
+            }
+        }
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)

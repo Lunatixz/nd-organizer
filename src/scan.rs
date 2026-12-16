@@ -2461,6 +2461,23 @@ pub fn cleanup_step(cfg: &Config, library_id: i32) -> Result<usize, String> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
 
+    let mut excludes = cfg.exclude_paths.clone();
+    let backup = cfg.backup_path.trim();
+    if !backup.is_empty() {
+        let root_norm = root.to_string_lossy().replace('\\', "/");
+        let root_trimmed = root_norm.trim_end_matches('/');
+        let b_norm = backup.replace('\\', "/");
+        let b_trimmed = b_norm.trim_end_matches('/');
+        if let Some(rel) = b_trimmed
+            .strip_prefix(root_trimmed)
+            .and_then(|s| s.strip_prefix('/'))
+        {
+            if !rel.is_empty() && !excludes.iter().any(|e| e == rel) {
+                excludes.push(rel.to_string());
+            }
+        }
+    }
+
     let budget = std::time::Duration::from_secs(15);
     let (lines, m, d, done) = crate::organizer::cleanup_walk(
         &root,
@@ -2468,7 +2485,7 @@ pub fn cleanup_step(cfg: &Config, library_id: i32) -> Result<usize, String> {
         dry,
         cfg.cleanup_no_audio_folders,
         cfg.skip_hidden_files,
-        &cfg.exclude_paths,
+        &excludes,
         budget,
     );
     merged += m;
