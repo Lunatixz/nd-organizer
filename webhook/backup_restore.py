@@ -82,7 +82,7 @@ def run_backup():
     rows = 0
     try:
         cfg_text, cfg_keys = _config_json()
-        with zipfile.ZipFile(part, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
+        with zipfile.ZipFile(part, "w", zipfile.ZIP_DEFLATED, compresslevel=1, allowZip64=True) as zf:
             zf.writestr("manifest.json", json.dumps({
                 "version": BACKUP_VERSION,
                 "service": "nd-organizer-backup",
