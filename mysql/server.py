@@ -469,12 +469,18 @@ class Handler(BaseHTTPRequestHandler):
                 ver = open(os.path.join(os.path.dirname(__file__), "VERSION")).read().strip()
             except Exception:
                 pass
-            return self._send(200, {
+            body = json.dumps({
                 "ok": True,
                 "service": "nd-organizer-mysql",
                 "port": PORT,
                 "version": ver,
-            })
+            }).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self._wfile_write(body)
+            return
         if self.path.startswith("/logs"):
             body = "\n".join(LOG_BUFFER).encode()
             self.send_response(200)
