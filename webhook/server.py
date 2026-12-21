@@ -3833,8 +3833,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         rows = ""
         # Render only the most recent entries - iterating all 100k+ events on
         # every refresh is what was stalling the dashboard. 500 is plenty for
-        # the activity feed; older events stay in the log file.
-        for ts, path, body in reversed(entries[:500]):
+        # the activity feed; older events stay in the log file. entries is
+        # oldest->newest (load_log appends the tail in file order), so the
+        # newest live at the END - slicing [:500] pinned the feed to the
+        # oldest events (days stale) instead of what is happening now.
+        for ts, path, body in reversed(entries[-500:]):
             rows += activity_entry(ts, path, body, mode)
         if not rows:
             rows = "<div class='note'>Waiting for the plugin to POST its status/reports &hellip;</div>"
