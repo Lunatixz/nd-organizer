@@ -1032,7 +1032,8 @@ def kv_op(op, **kw):
         try:
             req = urllib.request.Request(url, data=json.dumps(body).encode(),
                                          headers={"Content-Type": "application/json"})
-            with urllib.request.urlopen(req, timeout=5) as r:
+            timeout = 20 if op.startswith("history_") else 5
+            with urllib.request.urlopen(req, timeout=timeout) as r:
                 out = json.load(r)
             if isinstance(out, dict) and "result" in out:
                 out = out["result"]  # sidecar wraps every response: {"result": ...}

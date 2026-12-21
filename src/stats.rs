@@ -1613,7 +1613,7 @@ pub mod host_stats {
                     headers,
                     no_follow_redirects: false,
                     body: body.to_string().into_bytes(),
-                    timeout_ms: remaining.as_millis().min(8_000) as i32,
+                    timeout_ms: remaining.as_millis().min(20_000) as i32,
                 };
                 match host::http::send(req) {
                     Ok(Some(resp)) if resp.status_code == 200 => {

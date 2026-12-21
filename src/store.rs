@@ -200,11 +200,31 @@ impl Kv {
                 // frozen 15k-unverified-list incident: every shrunk list went
                 // to host, mysql kept serving the stale one forever). One
                 // store only: fail the op, the task retries after cooldown.
-                match self.mysql_op("get", json!({ "key": key })) {
+                // Chunk reads above 6 MB raw (~8 MB base64) so large artwork
+                // entries never hit Navidrome's 10 MB HTTP response cap and
+                // trip the MySQL sidecar circuit breaker.
+                const CHUNK_BYTES: usize = 6_000_000;
+                match self.mysql_op("get", json!({ "key": key, "maxBytes": CHUNK_BYTES })) {
                     Ok(r) => {
                         let v = r.get("value").cloned().unwrap_or_default();
                         if let Some(b64) = v.as_str() {
-                            Ok(Some(BASE64.decode(b64).map_err(|e| e.to_string())?))
+                            let mut buf = BASE64.decode(b64).map_err(|e| e.to_string())?;
+                            let total = r.get("total").and_then(|t| t.as_u64()).unwrap_or(0) as usize;
+                            while total > buf.len() {
+                                let cr = self.mysql_op(
+                                    "get_chunk",
+                                    json!({ "key": key, "offset": buf.len(), "limit": CHUNK_BYTES }),
+                                )?;
+                                let Some(cb64) = cr.get("value").and_then(|v| v.as_str()) else {
+                                    break;
+                                };
+                                let part = BASE64.decode(cb64).map_err(|e| e.to_string())?;
+                                if part.is_empty() {
+                                    break;
+                                }
+                                buf.extend_from_slice(&part);
+                            }
+                            Ok(Some(buf))
                         } else {
                             Ok(None)
                         }

@@ -540,26 +540,22 @@ pub mod host_lidarr {
             None => return Err("Lidarr PUT album: no response".into()),
         }
         // AlbumSearch works off monitored tracks — flip the album's
-        // unmonitored tracks as well (partial track PUT mirrors the
-        // proven set_track_rating pattern).
+        // unmonitored tracks via /api/v1/track/monitor (PUT /api/v1/track/{id}
+        // returns HTTP 405 Allow: GET in Lidarr).
         let turl = format!("{base}/api/v1/track?albumId={album_id}");
         if let Some(resp) = lidarr_send(cfg, "GET", turl, vec![])? {
             if resp.status_code == 200 {
                 if let Ok(tracks) = serde_json::from_slice::<Vec<Value>>(&resp.body) {
-                    for t in &tracks {
-                        if t.get("monitored").and_then(|m| m.as_bool()) == Some(false) {
-                            let Some(tid) = t.get("id").and_then(|i| i.as_i64()) else {
-                                continue;
-                            };
-                            let body =
-                                serde_json::json!({"monitored": true}).to_string().into_bytes();
-                            let _ = lidarr_send(
-                                cfg,
-                                "PUT",
-                                format!("{base}/api/v1/track/{tid}"),
-                                body,
-                            )?;
-                        }
+                    let tids: Vec<i64> = tracks
+                        .iter()
+                        .filter(|t| t.get("monitored").and_then(|m| m.as_bool()) == Some(false))
+                        .filter_map(|t| t.get("id").and_then(|i| i.as_i64()))
+                        .collect();
+                    if !tids.is_empty() {
+                        let body = serde_json::json!({"trackIds": tids, "monitored": true})
+                            .to_string()
+                            .into_bytes();
+                        let _ = lidarr_send(cfg, "PUT", format!("{base}/api/v1/track/monitor"), body)?;
                     }
                 }
             }
@@ -662,6 +658,8 @@ pub mod host_lidarr {
         let put_url = format!("{base}/api/v1/track/{track_id}");
         match lidarr_send(cfg, "PUT", put_url, body.to_string().into_bytes()) {
             Ok(Some(resp)) if resp.status_code < 300 => Ok(Some(track_id)),
+            // Lidarr /api/v1/track/{id} is read-only (Allow: GET -> HTTP 405).
+            Ok(Some(resp)) if resp.status_code == 405 => Ok(None),
             Ok(Some(resp)) => Err(format!("Lidarr track setRating returned HTTP {}", resp.status_code)),
             Ok(None) => Err("no response".into()),
             Err(e) => Err(e),

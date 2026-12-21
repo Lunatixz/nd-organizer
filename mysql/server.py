@@ -167,6 +167,7 @@ def handle(db, op, body):
                 return {"ok": True}
             if op == "get":
                 key = body["key"]
+                max_bytes = int(body.get("maxBytes") or 0)
                 cur.execute(
                     "SELECT value FROM kvstore WHERE `key`=%s AND " + NOT_EXPIRED,
                     (key,),
@@ -174,7 +175,31 @@ def handle(db, op, body):
                 row = cur.fetchone()
                 if row is None:
                     return {"value": None, "exists": False}
-                return {"value": base64.b64encode(row[0]).decode(), "exists": True}
+                raw = row[0]
+                if max_bytes > 0 and len(raw) > max_bytes:
+                    return {
+                        "value": base64.b64encode(raw[:max_bytes]).decode(),
+                        "exists": True,
+                        "total": len(raw),
+                    }
+                return {"value": base64.b64encode(raw).decode(), "exists": True}
+            if op == "get_chunk":
+                key = body["key"]
+                offset = max(0, int(body.get("offset") or 0))
+                limit = max(1, min(6_000_000, int(body.get("limit") or 6_000_000)))
+                cur.execute(
+                    "SELECT SUBSTRING(value, %s, %s), OCTET_LENGTH(value) FROM kvstore WHERE `key`=%s AND " + NOT_EXPIRED,
+                    (offset + 1, limit, key),
+                )
+                row = cur.fetchone()
+                if row is None:
+                    return {"value": None, "exists": False}
+                chunk = row[0] or b""
+                return {
+                    "value": base64.b64encode(chunk).decode(),
+                    "exists": True,
+                    "total": int(row[1] or 0),
+                }
             if op == "has":
                 key = body["key"]
                 cur.execute(

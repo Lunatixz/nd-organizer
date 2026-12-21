@@ -353,6 +353,25 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         query = parsed.query
+        # Health endpoint for the webhook dashboard (never forwarded).
+        if method == "GET" and path.rstrip("/").endswith("/health"):
+            ver = ""
+            try:
+                ver = open(os.path.join(os.path.dirname(__file__), "VERSION")).read().strip()
+            except Exception:
+                pass
+            body = json.dumps({
+                "ok": True,
+                "service": "nd-organizer-proxy",
+                "port": PORT,
+                "version": ver,
+            }).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self._wfile_write(body)
+            return
         # Sidecar log reader for the webhook dashboard (never forwarded).
         if method == "GET" and path.rstrip("/").endswith("/logs"):
             body = "\n".join(LOG_BUFFER).encode()

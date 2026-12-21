@@ -1040,7 +1040,7 @@ pub fn verify_step(
                     headers: std::collections::HashMap::new(),
                     no_follow_redirects: false,
                     body: vec![],
-                    timeout_ms: 10_000,
+                    timeout_ms: 20_000,
                 };
                 match host::http::send(req) {
                     Ok(Some(resp)) if resp.status_code == 200 => {
@@ -1214,7 +1214,7 @@ pub fn verify_step(
             headers: std::collections::HashMap::new(),
             no_follow_redirects: false,
             body: body.to_string().into_bytes(),
-            timeout_ms: 10_000,
+            timeout_ms: 20_000,
         };
 
         match host::http::send(req) {
@@ -5050,7 +5050,7 @@ fn essentia_submit_batch(
             headers,
             no_follow_redirects: false,
             body: json!({"paths": paths}).to_string().into_bytes(),
-            timeout_ms: 10_000,
+            timeout_ms: 20_000,
         };
         match nd_pdk::host::http::send(req) {
             Ok(Some(resp)) if resp.status_code == 200 => {
