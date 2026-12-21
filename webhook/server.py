@@ -1004,8 +1004,7 @@ def service_cards(skip=None):
             continue
         cname = "nd-organizer-" + short
         port = SIDECAR_LOG_PORTS.get(cname, 0)
-        probe_path = "/status" if short == "mysql" else "/health"
-        h = _fetch_json(cname, port, probe_path, _sidecar_status) if port else None
+        h = _fetch_json(cname, port, "/health", _sidecar_status) if port else None
         hb_ts = services.get(short)
         age = max(0, int(now - hb_ts)) if hb_ts else None
         up = (isinstance(h, dict) and (h.get("ok") is True or h.get("service") == cname)) or (

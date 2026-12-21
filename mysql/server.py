@@ -463,6 +463,18 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self._t0 = time.time()
+        if self.path.startswith("/health"):
+            ver = ""
+            try:
+                ver = open(os.path.join(os.path.dirname(__file__), "VERSION")).read().strip()
+            except Exception:
+                pass
+            return self._send(200, {
+                "ok": True,
+                "service": "nd-organizer-mysql",
+                "port": PORT,
+                "version": ver,
+            })
         if self.path.startswith("/logs"):
             body = "\n".join(LOG_BUFFER).encode()
             self.send_response(200)
