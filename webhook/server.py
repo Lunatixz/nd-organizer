@@ -988,32 +988,34 @@ def integrations_html():
     return banner + summary + "<div class='integrations'>%s</div>" % cards
 
 def service_cards(skip=None):
-    """Sidecar liveness cards (from heartbeats + the webhook's own last
-    request). Green = seen recently, red = stale/no signal. Services already
-    reported by the plugin's integration checks (same endpoint) are skipped so
-    they aren't shown twice, and sidecars that haven't signalled in a while are
-    hidden entirely (they're not running)."""
-    skip = skip or set()
+    """Sidecar health cards for all non-UI sidecars (AcoustID, Essentia, Proxy,
+    MySQL). Webhook is omitted since viewing the dashboard already proves it is
+    up. Uses the shared 30s /health cache plus heartbeat age when available."""
+    skip = {s.lower() for s in (skip or set())}
     now = time.time()
-    skip.update({"webhook"})  # webhook reads own log, shown separately
     cards = ""
-    for name in sorted(services):
-        if name.lower() in skip:
+    for short, label_name in (
+        ("acoustid", "AcoustID"),
+        ("essentia", "Essentia"),
+        ("proxy", "Proxy"),
+        ("mysql", "MySQL"),
+    ):
+        if short in skip:
             continue
-        if name.lower() == "mysql":
-            continue  # MySQL is handled separately in sidecar_logs_html
-        age = max(0, int(now - services[name]))
-        if age > 120:
-            continue  # no signal in 2 min -> not running, hide it
-        label_name = name.title()
-        if age < 120:
-            cls, label = "ok", "UP"
-        else:
-            cls, label = "warn", "WEAK"
+        cname = "nd-organizer-" + short
+        port = SIDECAR_LOG_PORTS.get(cname, 0)
+        h = _fetch_json(cname, port, "/health", _sidecar_status) if port else None
+        hb_ts = services.get(short)
+        age = max(0, int(now - hb_ts)) if hb_ts else None
+        up = (isinstance(h, dict) and (h.get("ok") is True or h.get("service") == cname)) or (
+            age is not None and age < 120
+        )
+        cls, label = ("ok", "UP") if up else ("bad", "OFFLINE")
+        detail = ("last signal %ds ago" % age) if age is not None else ("http://%s:%d" % (cname, port))
         cards += ("<div class='ig'><div class='ig-top'><span class='ig-name'>%s</span>"
                   "<span class='ig-state %s'>%s</span></div>"
-                  "<span class='dim'>last signal %ds ago</span></div>") % (
-            esc(label_name), cls, label, age)
+                  "<span class='dim'>%s</span></div>") % (
+            esc(label_name), cls, label, esc(detail))
     return cards
 
 
