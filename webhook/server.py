@@ -1852,15 +1852,25 @@ def _history_missing(target, limit):
 
 def _history_push_as(target, cfg):
     sk = as_session(target)
+    # Libre.fm rate-limits scrobble WRITES hard: reads and track.love are fine,
+    # but a 50-scrobble burst (or any rapid-fire sequence) trips 429/503 even
+    # with a valid session. Pace it gently - small batches, real gaps, and let
+    # concurrent favsync traffic settle first. Last.fm keeps the fast path.
+    librefm = target == "librefm"
+    batch = 10 if librefm else _HISTORY_PUSH_BATCH
+    cap = 100 if librefm else _HISTORY_PUSH_CYCLE_CAP
+    gap = 3.0 if librefm else 0.5
+    if librefm:
+        time.sleep(5)
     pushed = 0
-    for _ in range(_HISTORY_PUSH_CYCLE_CAP // _HISTORY_PUSH_BATCH):
-        rows = _history_missing(target, _HISTORY_PUSH_BATCH)
+    for _ in range(max(1, cap // batch)):
+        rows = _history_missing(target, batch)
         if not rows:
             break
         _as_call(target, "track.scrobble", _as_scrobble_params(rows), sk=sk)
         _history_mark_pushed(target, rows)
         pushed += len(rows)
-        time.sleep(0.5)
+        time.sleep(gap)
     return pushed
 
 
