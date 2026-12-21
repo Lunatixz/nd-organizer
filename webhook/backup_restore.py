@@ -19,8 +19,9 @@ _srv = None
 def bind(srv_mod):
     global _srv
     _srv = srv_mod
-    for k in ("plugin_config", "_mysql_cfg", "kv_op", "_navidrome_container",
-              "db_query", "entries", "_KV_CACHE", "_PLUGIN_CFG", "DB_PATH", "RADIO_DB_PATH"):
+    for k in ("plugin_config", "_mysql_cfg", "kv_op", "kv_get_int", "kv_get_json",
+              "_navidrome_container", "db_query", "entries", "_KV_CACHE",
+              "_PLUGIN_CFG", "DB_PATH", "RADIO_DB_PATH"):
         if hasattr(srv_mod, k):
             globals()[k] = getattr(srv_mod, k)
 

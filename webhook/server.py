@@ -1335,44 +1335,49 @@ def _rollback_detail_html(recs, rolled_back, hist=None):
     return "".join(parts)
 
 
+_ROLLBACK_CACHE = [0.0, None]
+
+
 def rollback_runs_html():
-    """Every apply run ever recorded: run ID, when, what it changed, whether it
-    was rolled back, and whether its undo data is still present. Run listings
-    come from the never-pruned `history:` keys unioned with live `apply:`
-    records, so IDs stay visible forever even after retention prunes the undo
-    data."""
-    # Live undo data (apply records) - the source of detail when present.
+    """Recent apply runs (capped at 25, cached 60s): run ID, when, what it
+    changed, whether it was rolled back, and whether its undo data is still
+    present."""
+    now = time.time()
+    if _ROLLBACK_CACHE[1] is not None and now - _ROLLBACK_CACHE[0] < 60:
+        return _ROLLBACK_CACHE[1]
+    # List keys cheaply (no values) and select only the 25 newest runs BEFORE
+    # fetching apply:* payloads — fetching all apply:* values was 8.5s / 824KB.
     la = kv_op("list", prefix="apply:") or {}
-    keys = la.get("keys") or []
-    vals = (kv_op("get_many", keys=keys) or {}).get("values") or {}
-    runs = {}
-    for k in keys:
+    all_apply_keys = la.get("keys") or []
+    by_run_keys = {}
+    for k in all_apply_keys:
         run = k[len("apply:"):].rsplit(":", 1)[0]
-        try:
-            rec = json.loads(base64.b64decode(vals[k]))
-        except Exception:
-            continue
-        runs.setdefault(run, []).append(rec)
-    # Persistent history summaries (never pruned with the undo data).
+        by_run_keys.setdefault(run, []).append(k)
     hist = {}
     hkeys = (kv_op("list", prefix="history:") or {}).get("keys") or []
     if hkeys:
-        hvals = (kv_op("get_many", keys=hkeys) or {}).get("values") or {}
-        for k in hkeys:
+        hvals = (kv_op("get_many", keys=hkeys[-50:]) or {}).get("values") or {}
+        for k in hkeys[-50:]:
             run = k[len("history:"):]
             try:
                 hist[run] = json.loads(base64.b64decode(hvals[k]))
             except Exception:
                 continue
     all_runs = sorted(
-        set(runs) | set(hist),
-        key=lambda r: max(
-            [rec.get("ts", 0) for rec in runs.get(r, [])]
-            + [int((hist.get(r) or {}).get("ts") or 0)]
-            + [0]
-        ),
+        set(by_run_keys) | set(hist),
+        key=lambda r: (int((hist.get(r) or {}).get("ts") or 0), r),
         reverse=True,
-    )[:100]
+    )[:25]
+    fetch_keys = [k for r in all_runs for k in by_run_keys.get(r, ())]
+    vals = (kv_op("get_many", keys=fetch_keys) or {}).get("values") or {} if fetch_keys else {}
+    runs = {}
+    for k in fetch_keys:
+        run = k[len("apply:"):].rsplit(":", 1)[0]
+        try:
+            rec = json.loads(base64.b64decode(vals[k]))
+        except Exception:
+            continue
+        runs.setdefault(run, []).append(rec)
     done = set()
     for k in (kv_op("list", prefix="rollback:done:") or {}).get("keys") or []:
         done.add(k[len("rollback:done:"):])
@@ -1418,11 +1423,54 @@ def rollback_runs_html():
             esc(run), when, n_albums, n_files, tags, expires,
             _rollback_detail_html(recs, run in done, h))
     if not out:
-        return ("<div class='note'>No apply runs yet - rollback data appears here "
-                "as soon as a run moves files.</div>")
-    return ("<div class='dim'>Set <b>rollbackRunId</b> to a run ID in the plugin settings, "
-            "then run a pass to restore that run. Newest first; run IDs are kept forever, "
-            "undo data expires after rollbackRetentionDays.</div>") + out
+        res = ("<div class='note'>No apply runs yet - rollback data appears here "
+               "as soon as a run moves files.</div>")
+    else:
+        res = ("<div class='dim'>Set <b>rollbackRunId</b> to a run ID in the plugin settings, "
+               "then run a pass to restore that run. Showing latest %d runs; run IDs are kept forever, "
+               "undo data expires after %d days.</div>") % (len(all_runs), ret_days) + out
+    _ROLLBACK_CACHE[0], _ROLLBACK_CACHE[1] = now, res
+    return res
+
+
+def backup_html():
+    """Backup & Restore status card + trigger/restore controls."""
+    cfg = plugin_config() or {}
+    enabled = cfg.get("backupEnabled") in (True, "true", "1", "on")
+    path = str(cfg.get("backupPath") or "").strip() or "/music/nd-organizer-backups"
+    try:
+        days = int(cfg.get("backupEveryDays") or 7)
+    except (TypeError, ValueError):
+        days = 7
+    last_ts = kv_get_int("backup.last_ts") or 0
+    last_str = _age(last_ts) if last_ts else "never"
+    badge = "<span class='tag ok'>ENABLED</span>" if enabled else "<span class='tag dim'>DISABLED</span>"
+    if _backup_mod._BACKUP_STATE.get("running"):
+        badge = "<span class='tag run'>RUNNING</span>"
+    zips = []
+    if path and os.path.isdir(path):
+        for fn in sorted(os.listdir(path), reverse=True):
+            if fn.endswith(".zip") and not fn.endswith(".part"):
+                fp = os.path.join(path, fn)
+                try:
+                    st = os.stat(fp)
+                    zips.append((fn, fp, st.st_size, int(st.st_mtime)))
+                except OSError:
+                    continue
+    rows = ""
+    for fn, fp, sz, mt in zips[:15]:
+        when = datetime.fromtimestamp(mt, tz=timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M")
+        fp_js = json.dumps(fp).replace("&", "&amp;").replace('"', "&quot;")
+        rows += ("<tr><td><code>%s</code></td><td class='dim'>%s</td><td>%s</td>"
+                 "<td><button class='btn-sm' onclick='restoreBackup(%s)'>Restore</button></td></tr>") % (
+            esc(fn), esc(when), _fmt_bytes(sz), fp_js)
+    tbl = ("<table><tr><th>Archive</th><th>Created</th><th>Size</th><th></th></tr>%s</table>" % rows) if rows else (
+        "<div class='note'>No backup archives found in <code>%s</code> yet. Click <b>Backup Now</b> to create one.</div>" % esc(path)
+    )
+    return ("<div class='sc'><div class='sc-top'><b>KV &amp; Config Backups</b> %s "
+            "<span class='dim'>every %dd &middot; last: %s &middot; <code>%s</code></span>"
+            "<button class='btn-grad' style='margin-left:auto;padding:5px 12px;font-size:12px' onclick='backupNow()'>Backup Now</button></div>%s</div>"
+            % (badge, days, esc(last_str), esc(path), tbl))
 
 
 # ---------------------------------------------------------------- dashboard bits
@@ -1945,7 +1993,10 @@ def activity_entry(ts, path, body, fallback_mode):
         if isinstance(plans, list) and plans:
             detail += plans_html(plans)
         if j.get("kind") == "report" and j.get("text"):
-            detail += "<details open><summary>report text</summary><pre>%s</pre></details>" % esc(j["text"])
+            txt = j["text"]
+            if len(txt) > 8000:
+                txt = txt[:8000] + "\n... (truncated for dashboard speed)"
+            detail += "<details open><summary>report text</summary><pre>%s</pre></details>" % esc(txt)
         elif j.get("feedback"):
             detail += "<div class='feedback'>%s</div>" % esc(j["feedback"])
         if warns:
@@ -2107,6 +2158,50 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._send(200, {"ok": True, "message": "rescan signal posted"})
             except Exception as e:
                 log.exception("force-rescan failed")
+                self._send(500, {"ok": False, "error": str(e)})
+            return
+        if self.path.rstrip("/").endswith("/backup-now"):
+            with _backup_mod._BACKUP_LOCK:
+                if _backup_mod._BACKUP_STATE["running"] or _backup_mod._RESTORE_STATE["running"]:
+                    self._send(409, {"ok": False, "error": "backup or restore already running"})
+                    return
+                _backup_mod._BACKUP_STATE["running"] = True
+            def _bg_backup():
+                try:
+                    run_backup()
+                except Exception as e:
+                    log.error("manual backup failed: %s", e)
+                finally:
+                    with _backup_mod._BACKUP_LOCK:
+                        _backup_mod._BACKUP_STATE["running"] = False
+            threading.Thread(target=_bg_backup, daemon=True).start()
+            self._send(200, {"ok": True, "message": "backup started"})
+            return
+        if self.path.rstrip("/").endswith("/restore-now"):
+            try:
+                req = json.loads(body) if body else {}
+                zpath = str(req.get("path") or "").strip()
+                if not valid_restore_path(zpath) or not os.path.isfile(zpath):
+                    self._send(400, {"ok": False, "error": "invalid backup zip path"})
+                    return
+                with _backup_mod._BACKUP_LOCK:
+                    if _backup_mod._BACKUP_STATE["running"] or _backup_mod._RESTORE_STATE["running"]:
+                        self._send(409, {"ok": False, "error": "backup or restore already running"})
+                        return
+                    _backup_mod._RESTORE_STATE["running"] = True
+                def _bg_restore():
+                    try:
+                        info = run_restore(zpath)
+                        entries.append((datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+                                        "/restore", json.dumps({"restored": info})))
+                    except Exception as e:
+                        log.error("manual restore failed: %s", e)
+                    finally:
+                        with _backup_mod._BACKUP_LOCK:
+                            _backup_mod._RESTORE_STATE["running"] = False
+                threading.Thread(target=_bg_restore, daemon=True).start()
+                self._send(200, {"ok": True, "message": "restore started"})
+            except Exception as e:
                 self._send(500, {"ok": False, "error": str(e)})
             return
         # Starred pull: the plugin POSTs a Subsonic getStarred2 JSON response
@@ -2565,6 +2660,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 .replace("__ALBUMS__", albums_html)
                 .replace("__TASKS__", tasks_html())
                 .replace("__ARTISTS__", artists_html())
+                .replace("__BACKUPS__", backup_html())
                 .replace("__ROLLBACK__", rollback_runs_html())
                 .replace("__TRAILOPEN__", "open" if (status_j or {}).get("inProgress") else "")
                 .replace("__TRAIL__", processing_html())
@@ -2823,8 +2919,9 @@ footer{color:var(--text2);font-size:11px;text-align:center;margin-top:12px;lette
 <header>
 <div class="hrow">
 <h1><img src="https://raw.githubusercontent.com/Lunatixz/nd-organizer/main/images/icon.png" alt="nd-organizer" style="height:24px;width:24px;border-radius:4px"><span class="grad-text">nd-organizer</span></h1>
+<span class="tag ok" style="font-size:11px;text-transform:uppercase">__MODE__</span>
 <button class="btn-grad" onclick="forceRescan()" style="padding:5px 14px;font-size:.85rem">Force Rescan</button>
-<nav class="hnav"><a href="#added">Added</a><a href="#played">Played</a><a href="#filters">Filters</a><a href="#artists">Artists</a><a href="#activity">Activity</a><a href="#health">Health</a><a href="#actions">Actions</a><a href="#rollback">Rollback</a><a href="#sidecars">Sidecars</a></nav>
+<nav class="hnav"><a href="#added">Added</a><a href="#played">Played</a><a href="#filters">Filters</a><a href="#artists">Artists</a><a href="#activity">Activity</a><a href="#health">Health</a><a href="#actions">Actions</a><a href="#backups">Backups</a><a href="#rollback">Rollback</a><a href="#sidecars">Sidecars</a></nav>
 </div>
 <div class="sub">__COUNT__ events &middot; plugin: __PLUGIN__ &middot; checked __UPDATED__ &middot; auto-refresh 30s &middot; log: __LOG__</div>
 </header>
@@ -2844,6 +2941,7 @@ __KPI__
 <details class="collapse" open id="artists"><summary>Top artists (plays vs skips)</summary><div class="collapse-body">__ARTISTS__</div></details>
 <details class="collapse" open id="health"><summary>Health &amp; integrations</summary><div class="collapse-body">__INTEGRATIONS__</div></details>
 <details class="collapse" open id="actions"><summary>Planned actions</summary><div class="collapse-body">__ALBUMS__</div></details>
+<details class="collapse" open id="backups"><summary>Backups &amp; restore</summary><div class="collapse-body">__BACKUPS__</div></details>
 <details class="collapse" open id="rollback"><summary>Rollback history &amp; run IDs</summary><div class="collapse-body">__ROLLBACK__</div></details>
 <details class="collapse" __TRAILOPEN__ id="trail"><summary>Processing trail</summary><div class="collapse-body">__TRAIL__</div></details>
 <details class="collapse" id="recent"><summary>Recently processed</summary><div class="collapse-body">__RECENT__</div></details>
@@ -2864,6 +2962,20 @@ function forceRescan(){
     if(d.ok){alert('Rescan signal posted — next scheduled run will re-scan from scratch');}
     else{alert('Error: '+(d.error||'unknown'));}
   }).catch(function(){if(btn){btn.disabled=false;btn.textContent='Force Rescan';}alert('Request failed');});
+}
+function backupNow(){
+  fetch('/backup-now',{method:'POST'}).then(function(r){return r.json()}).then(function(d){
+    if(d.ok){alert('Backup started in background — refresh in a moment to see the archive.');}
+    else{alert('Backup error: '+(d.error||'unknown'));}
+  }).catch(function(){alert('Backup request failed');});
+}
+function restoreBackup(path){
+  if(!confirm('Restore KV store & plugin config from:\n'+path+'\n\nThis overwrites current KV state and config. Continue?')) return;
+  fetch('/restore-now',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path:path})})
+    .then(function(r){return r.json()}).then(function(d){
+      if(d.ok){alert('Restore started in background — watch Activity for completion.');}
+      else{alert('Restore error: '+(d.error||'unknown'));}
+    }).catch(function(){alert('Restore request failed');});
 }
 // Persist collapsible-section open state across reloads.
 (function () {
@@ -3018,6 +3130,8 @@ def _do_starred_pull():
 
 
 if __name__ == "__main__":
+    _backup_mod.bind(sys.modules[__name__])
+    _history_mod.bind(sys.modules[__name__])
     if "--self-check" in sys.argv:
         rec = {"seq": 1, "from_dir": "Album", "to_dir": "Artist/Album (2020)",
                "file_renames": [{"from": "01 - Old.flac", "to": "01 - New.flac"}],
