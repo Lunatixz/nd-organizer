@@ -1460,35 +1460,9 @@ pub(crate) mod wasm {
         // These are external APIs unreachable from the WASM sandbox. The
         // webhook probes them directly via normal HTTP.
 
-        // 6. Last.fm / Libre.fm (external API — scrobble + favorites)
-        let lfm_base = if cfg.scrobble_provider == "librefm" {
-            "https://libre.fm"
-        } else {
-            "https://ws.audioscrobbler.com"
-        };
-        let lfm_name = if cfg.scrobble_provider == "librefm" { "Libre.fm" } else { "Last.fm" };
-        let lfm_key = crate::favorites::host_favorites::prov_api_key(cfg);
-        let lfm_user = crate::favorites::host_favorites::prov_user(cfg);
-        if lfm_key.trim().is_empty() || lfm_user.trim().is_empty() {
-            arr.push(json!({"name":lfm_name,"state":"notConfigured","detail":"set lastfmApiKey + lastfmUser"}));
-        } else if cfg.favorites_sync_lastfm
-            && !crate::favorites::host_favorites::prov_api_secret(cfg).trim().is_empty()
-            && !crate::favorites::host_favorites::prov_password(cfg).trim().is_empty()
-        {
-            match lastfm_auth_issue(cfg) {
-                Some(issue) => arr.push(json!({"name":lfm_name,"state":"authFailed","detail":issue})),
-                None => arr.push(json!({"name":lfm_name,"state":"ok","detail":"auth ok (favorites)"})),
-            }
-        } else {
-            let url = format!(
-                "{lfm_base}/2.0/?method=user.getinfo&user={}&api_key={}&format=json",
-                lfm_user, lfm_key
-            );
-            match probe_ok("lastfm", &url, &empty) {
-                None => arr.push(json!({"name":lfm_name,"state":"ok","detail":"api reachable"})),
-                Some(w) => arr.push(json!({"name":lfm_name,"state":"unreachable","detail":w})),
-            }
-        }
+        // 6. Last.fm / Libre.fm — external APIs, NOT shown here: the health
+        // monitor is for sidecars (AcoustID above, the rest via the webhook's
+        // sidecar cards). API problems surface as config warnings instead.
 
         // 8. MusicBrainz + ListenBrainz are probed only via actual lookups;
         // health pings from WASM give false offline, so no card here.
