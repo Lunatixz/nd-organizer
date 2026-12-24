@@ -446,6 +446,7 @@ pub fn meta_refresh_step(cfg: &Config, library_id: i32) -> Result<String, String
                 if !idx.mbid_album.trim().is_empty()
                     && (cur.mbid_album.trim().is_empty() || cur.mbid_recording.trim().is_empty())
                     && !past(start, budget)
+                    && abs.exists()
                 {
                     match crate::tags::write_mbids(
                         &abs,

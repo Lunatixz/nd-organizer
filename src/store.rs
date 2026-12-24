@@ -62,6 +62,20 @@ pub struct MysqlDb {
     pub password: String,
 }
 
+/// Normalize KV keys to <= 250 bytes so long paths/titles never violate MariaDB's
+/// VARCHAR(256) key limit or trip the MySQL sidecar circuit breaker.
+fn safe_mysql_key(key: &str) -> String {
+    if key.len() <= 200 {
+        return key.to_string();
+    }
+    let h = crate::state::fnv1a64(key);
+    let mut end = 180.min(key.len());
+    while end > 0 && !key.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("h:{h:016x}:{}", &key[..end])
+}
+
 /// The active backend, chosen from the plugin config. Cached once so kvstore
 /// operations never pay a per-op config load (a scan chunk does hundreds of
 /// them). The backend only changes when the plugin is reloaded (Navidrome
@@ -175,7 +189,7 @@ impl Kv {
             // ponytail: 5s, not 15s — one hung sidecar call inside a walk chunk
             // (30s task budget) used to be a death sentence; local sidecar ops
             // are ms when healthy.
-            timeout_ms: 5_000,
+            timeout_ms: 10_000,
         };
         let resp = host::http::send(req).map_err(|e| e.to_string())?;
         let resp = resp.ok_or_else(|| "mysql sidecar: no response".to_string())?;
@@ -191,6 +205,8 @@ impl Kv {
     }
 
     pub fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+        let key = safe_mysql_key(key);
+        let key = key.as_str();
         match self {
             Kv::Host => host::kvstore::get(key).map_err(|e| e.to_string()),
             Kv::Mysql { .. } => {
@@ -241,6 +257,8 @@ impl Kv {
     }
 
     pub fn has(&self, key: &str) -> Result<bool, String> {
+        let key = safe_mysql_key(key);
+        let key = key.as_str();
         match self {
             Kv::Host => host::kvstore::has(key).map_err(|e| e.to_string()),
             Kv::Mysql { .. } => match self.mysql_op("has", json!({ "key": key })) {
@@ -256,6 +274,8 @@ impl Kv {
     }
 
     pub fn set(&self, key: &str, value: Vec<u8>) -> Result<(), String> {
+        let key = safe_mysql_key(key);
+        let key = key.as_str();
         match self {
             Kv::Host => host::kvstore::set(key, value).map_err(|e| e.to_string()),
             Kv::Mysql { .. } => {
@@ -268,6 +288,8 @@ impl Kv {
     }
 
     pub fn set_with_ttl(&self, key: &str, value: Vec<u8>, ttl_seconds: i64) -> Result<(), String> {
+        let key = safe_mysql_key(key);
+        let key = key.as_str();
         match self {
             Kv::Host => host::kvstore::set_with_ttl(key, value, ttl_seconds).map_err(|e| e.to_string()),
             Kv::Mysql { .. } => self
@@ -280,6 +302,8 @@ impl Kv {
     }
 
     pub fn delete(&self, key: &str) -> Result<(), String> {
+        let key = safe_mysql_key(key);
+        let key = key.as_str();
         match self {
             Kv::Host => host::kvstore::delete(key).map_err(|e| e.to_string()),
             Kv::Mysql { .. } => self

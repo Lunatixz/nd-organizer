@@ -354,6 +354,8 @@ def load_audio(path, duration=120):
             # MonoLoader: endTime removed — not supported in all Essentia versions.
             # Load full file; duration parameter is only used for librosa fallback.
             audio = es.MonoLoader(filename=path, sampleRate=44100)()
+            if duration and len(audio) > duration * 44100:
+                audio = audio[:int(duration * 44100)]
             return audio, None
         except Exception as e:
             log.error("Essentia audio load failed for %s: %s", path, e)
@@ -588,7 +590,7 @@ def _analyze_essentia(audio, path, genres, moods, structure, chroma, bpm):
     if bpm:
         try:
             rhythm_extractor = es.RhythmExtractor2013(method="multifeature")
-            bpm_val, beats, beats_confidence, bpm_intervals = rhythm_extractor(audio)
+            bpm_val, beats, beats_confidence, *_ = rhythm_extractor(audio)
             result["bpm"] = round(float(bpm_val), 1)
             result["bpm_confidence"] = round(float(beats_confidence), 4)
             result["beat_count"] = len(beats)

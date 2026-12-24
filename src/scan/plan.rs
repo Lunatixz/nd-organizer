@@ -883,6 +883,9 @@ pub fn plan_enrich_step(
                     if crate::store::kv().get(&dk).ok().flatten().is_some() {
                         continue;
                     }
+                    if !abs.exists() {
+                        continue;
+                    }
                     match crate::tags::write_mbids(
                         &abs,
                         &t.mbid_album,
