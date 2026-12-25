@@ -136,29 +136,31 @@ fn parse_releases(v: &Value, _artist: &str, album: &str) -> Option<MbRelease> {
         return None;
     }
     let want = album.trim().to_lowercase();
-    let ranked = releases.into_iter().filter_map(|r| {
-        let title_ok = r.title.to_lowercase() == want;
-        let group = r.release_group.as_ref();
-        let has_group = group.is_some();
-        // Prefer results that look like the artist/album we asked for.
-        let score = usize::from(title_ok) * 4 + usize::from(has_group) * 2;
-        Some((
-            score,
-            MbRelease {
-                release_mbid: r.id,
-                release_group_mbid: group.map(|g| g.id.clone()).unwrap_or_default(),
-                primary_type: group
-                    .and_then(|g| g.primary_type.clone())
-                    .unwrap_or_default(),
-                secondary_types: group.map(|g| g.secondary_types.clone()).unwrap_or_default(),
-                title: r.title,
-                date: r.date,
-                disambiguation: r.disambiguation.unwrap_or_default(),
-            },
-        ))
-    });
-    let mut all: Vec<_> = ranked.collect();
-    all.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut all: Vec<_> = releases
+        .into_iter()
+        .map(|r| {
+            let title_ok = r.title.to_lowercase() == want;
+            let group = r.release_group.as_ref();
+            let has_group = group.is_some();
+            // Prefer results that look like the artist/album we asked for.
+            let score = usize::from(title_ok) * 4 + usize::from(has_group) * 2;
+            (
+                score,
+                MbRelease {
+                    release_mbid: r.id,
+                    release_group_mbid: group.map(|g| g.id.clone()).unwrap_or_default(),
+                    primary_type: group
+                        .and_then(|g| g.primary_type.clone())
+                        .unwrap_or_default(),
+                    secondary_types: group.map(|g| g.secondary_types.clone()).unwrap_or_default(),
+                    title: r.title,
+                    date: r.date,
+                    disambiguation: r.disambiguation.unwrap_or_default(),
+                },
+            )
+        })
+        .collect();
+    all.sort_by_key(|a| std::cmp::Reverse(a.0));
     all.first().map(|(_, r)| r.clone())
 }
 

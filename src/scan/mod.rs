@@ -849,7 +849,7 @@ pub fn index_step(
 /// Phase 3: Verify file identities via AcoustID sidecar batch processing.
 /// Loads unverified files, sends them to the acoustid sidecar in batches,
 /// saves verified results to KV, and enqueues group task when complete.
-
+///
 /// Load or recompute the unverified file list. Cached in KV after first compute.
 /// The entire recompute is budgeted to 20s to stay within the WASM 30s deadline.
 pub(super) fn load_unverified(
@@ -912,11 +912,12 @@ pub(super) fn load_unverified(
                                     // placeholder (same as the old missing-field default).
                                     let force_unknown = crate::organizer::force_unknown_artist(cfg, t.as_ref());
 
-                                    if !force_unknown && !cfg.force_fingerprint {
-                                        if t.as_ref().is_some_and(|t| !t.mbid_album.is_empty()) {
-                                            verified_set.insert(k);
-                                            continue;
-                                        }
+                                    if !force_unknown
+                                        && !cfg.force_fingerprint
+                                        && t.as_ref().is_some_and(|t| !t.mbid_album.is_empty())
+                                    {
+                                        verified_set.insert(k);
+                                        continue;
                                     }
                                     if !force_unknown && tags.get("_acoustid_checked").and_then(|v| v.as_bool()).unwrap_or(false) {
                                         verified_set.insert(k);

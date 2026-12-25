@@ -516,7 +516,7 @@ pub fn migrate_mysql_chunk(cfg: &crate::config::Config, chunk: usize) -> Result<
         crate::wasm::log_info("db migration: no local keys found, marking complete");
         let _ = kv.mysql_op(
             "set",
-            json!({ "key": MIGRATED_MARKER, "value": BASE64.encode(b"1".to_vec()), "ttlSeconds": 0 }),
+            json!({ "key": MIGRATED_MARKER, "value": BASE64.encode(b"1"), "ttlSeconds": 0 }),
         );
         return Ok(MigrateStatus::Done);
     }
@@ -560,7 +560,7 @@ pub fn migrate_mysql_chunk(cfg: &crate::config::Config, chunk: usize) -> Result<
     if next >= sorted.len() {
         let _ = kv.mysql_op(
             "set",
-            json!({ "key": MIGRATED_MARKER, "value": BASE64.encode(b"1".to_vec()), "ttlSeconds": 0 }),
+            json!({ "key": MIGRATED_MARKER, "value": BASE64.encode(b"1"), "ttlSeconds": 0 }),
         );
         let _ = kv.mysql_op("delete", json!({ "key": MIGRATE_CURSOR }));
         crate::wasm::log_info(&format!(
@@ -572,7 +572,7 @@ pub fn migrate_mysql_chunk(cfg: &crate::config::Config, chunk: usize) -> Result<
         let next_key = &sorted[next];
         let _ = kv.mysql_op(
             "set",
-            json!({ "key": MIGRATE_CURSOR, "value": BASE64.encode(next_key.as_bytes().to_vec()), "ttlSeconds": 0 }),
+            json!({ "key": MIGRATE_CURSOR, "value": BASE64.encode(next_key.as_bytes()), "ttlSeconds": 0 }),
         );
         crate::wasm::log_info(&format!(
             "db: migrated {} keys to MySQL ({} remaining)",

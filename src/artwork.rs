@@ -197,14 +197,12 @@ pub fn fetch_with_fallback(
                     }
                 }
             }
-            "theaudiodb" => {
-                if !cfg.theaudiodb_key.is_empty() {
-                    if let Some(bytes) = crate::theaudiodb::host_theaudiodb::fetch_album_artwork(
-                        cfg, artist, album,
-                    ) {
-                        crate::log::debug(&format!("artwork: got image from theaudiodb for {artist} - {album}"));
-                        return Some((bytes, "theaudiodb".into()));
-                    }
+            "theaudiodb" if !cfg.theaudiodb_key.is_empty() => {
+                if let Some(bytes) = crate::theaudiodb::host_theaudiodb::fetch_album_artwork(
+                    cfg, artist, album,
+                ) {
+                    crate::log::debug(&format!("artwork: got image from theaudiodb for {artist} - {album}"));
+                    return Some((bytes, "theaudiodb".into()));
                 }
             }
             _ => {}

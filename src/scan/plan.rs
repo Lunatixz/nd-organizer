@@ -718,12 +718,11 @@ pub fn plan_enrich_step(
                             }
                         }
                     }
-                    if cfg.write_cover_jpg {
-                        if cfg.overwrite_art || !dir.join("cover.jpg").exists() {
-                            if crate::artwork::write_sidecar(&dir, bytes.clone()).is_ok() {
-                                sidecar = true;
-                            }
-                        }
+                    if cfg.write_cover_jpg
+                        && (cfg.overwrite_art || !dir.join("cover.jpg").exists())
+                        && crate::artwork::write_sidecar(&dir, bytes.clone()).is_ok()
+                    {
+                        sidecar = true;
                     }
                     if embedded > 0 || sidecar {
                         actions.push(serde_json::json!({

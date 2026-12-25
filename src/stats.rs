@@ -311,6 +311,7 @@ pub mod host_stats {
     /// Navidrome). A track that leaves playback between polls is:
     ///   - a SKIP if it stopped before `threshold_pct`% of its duration;
     ///   - a FULL PLAY otherwise - which also forgives one previous skip.
+    ///
     /// getNowPlaying returns every active session, so a single pass covers all
     /// users. Plays from observations are incremental (no historical scrobble
     /// ingestion), so weights build up over time on older hosts.
@@ -366,7 +367,7 @@ pub mod host_stats {
                 }
                 // Star tally (0-5 rating) - independent of the filter weights.
                 if cfg.star_tally_enabled && !prev.path.is_empty() {
-                    record_star_listen(cfg, &prev, pct);
+                    record_star_listen(cfg, prev, pct);
                 }
             }
         }
@@ -392,6 +393,7 @@ pub mod host_stats {
     ///   1. an external source passed in (Last.fm/MusicBrainz/Navidrome), or
     ///   2. the average of the album's track star ratings (from the tally),
     ///      keyed by the album directory (parent of each track's path).
+    ///
     /// Returns None when no tracks in the album are rated and no external rating.
     pub fn album_rating_for(album_dir: &str, external: Option<f64>) -> Option<f64> {
         if let Some(r) = external {
@@ -739,7 +741,7 @@ pub mod host_stats {
                     match host::subsonicapi::call(&love_uri) {
                         Ok(_) => {
                             t.loved = should_love;
-                            let _ = save_star(&t);
+                            save_star(&t);
                             loved_ops += 1;
                         }
                         Err(e) => crate::wasm::log_warn(&format!(
@@ -992,7 +994,7 @@ pub mod host_stats {
         // The webhook background thread populates this file every 5 min.
         let cache_path = std::path::Path::new("/data/plugins/nd-organizer/storage/starred_cache.json");
         if cache_path.exists() {
-            if let Ok(data) = std::fs::read_to_string(&cache_path) {
+            if let Ok(data) = std::fs::read_to_string(cache_path) {
                 if let Ok(cached) = serde_json::from_str::<serde_json::Value>(&data) {
                     if let Some(songs) = cached.get("songs").and_then(|s| s.as_array()) {
                         let mut seeded = 0usize;
@@ -1496,7 +1498,7 @@ pub mod host_stats {
             // Check cache first (7-day TTL).
             if let Ok(Some(v)) = crate::store::kv().get(&cache_key) {
                 if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&v) {
-                    if write_essentia_tags(&abs, &val, cfg.overwrite_existing_tags) {
+                    if write_essentia_tags(abs, &val, cfg.overwrite_existing_tags) {
                         written += 1;
                         crate::wasm::log_debug(&format!("essentia: cached genre for {}", abs.file_name().unwrap_or_default().to_string_lossy()));
                     }
@@ -1532,7 +1534,7 @@ pub mod host_stats {
                             serde_json::to_vec(&val).unwrap_or_default(),
                             7 * 24 * 3600,
                         );
-                        if write_essentia_tags(&abs, &val, cfg.overwrite_existing_tags) {
+                        if write_essentia_tags(abs, &val, cfg.overwrite_existing_tags) {
                             written += 1;
                             crate::wasm::log_debug(&format!("essentia: analyzed {}", abs.file_name().unwrap_or_default().to_string_lossy()));
                         }

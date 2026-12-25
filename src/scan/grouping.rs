@@ -11,14 +11,19 @@ pub fn group_step(cfg: &Config, library_id: i32) -> Result<(usize, usize), Strin
     let task_start = std::time::SystemTime::now();
     let task_budget = std::time::Duration::from_secs(24);
 
-    // Skip if verify is still active — the unverified list means verify hasn't
-    // finished. Stale group tasks from previous runs can block the queue otherwise.
-    let has_unverified = crate::store::kv()
-        .get(&format!("scan.unverified.{library_id}"))
-        .ok().flatten().is_some();
-    if has_unverified {
-        crate::wasm::log_info("group_step: deferred — verify still active");
-        return Ok((0, 0));
+    // Skip if verify is still active — a non-empty unverified list means verify
+    // hasn't finished. If an empty `[]` marker was left behind after verify
+    // completed, clear it and continue instead of stalling the organize chain.
+    let unverified_key = format!("scan.unverified.{library_id}");
+    if let Some(raw) = crate::store::kv().get(&unverified_key).ok().flatten() {
+        let non_empty = serde_json::from_slice::<Vec<(String, i64)>>(&raw)
+            .map(|list| !list.is_empty())
+            .unwrap_or(!raw.is_empty() && raw != b"[]");
+        if non_empty {
+            crate::wasm::log_info("group_step: deferred — verify still active");
+            return Ok((0, 0));
+        }
+        let _ = crate::store::kv().delete(&unverified_key);
     }
 
     // Skip if walk or index is still running — paths_key won't exist yet.
@@ -145,7 +150,7 @@ pub fn group_step(cfg: &Config, library_id: i32) -> Result<(usize, usize), Strin
             }
         }
         cursor += chunk.len();
-        if cursor == batch_size || cursor % 1000 == 0 {
+        if cursor == batch_size || cursor.is_multiple_of(1000) {
             crate::wasm::log_info(&format!(
                 "group_step: {}/{} tags read in {:?}",
                 cursor, file_list.len(), since(scan_start)
@@ -221,7 +226,8 @@ pub fn group_step(cfg: &Config, library_id: i32) -> Result<(usize, usize), Strin
     // Identity gate: files below minConfidence are split off. With
     // skipUnverified on they go to the artist's Singles folder via the
     // plan_singles task; with it off they're grouped by tags like the rest.
-    let (mut verified, mut failed): (Vec<(String, TrackTags)>, Vec<(String, TrackTags)>) =
+    type TagEntries = Vec<(String, TrackTags)>;
+    let (mut verified, mut failed): (TagEntries, TagEntries) =
         all_entries
             .into_iter()
             .partition(|(_, t)| crate::identity::is_verified(t, cfg.min_confidence, None));

@@ -141,7 +141,7 @@ pub fn verify_step(
 
     if unverified.is_empty() {
         crate::wasm::log_info("verify_step: all files verified, transitioning to group");
-        let _ = crate::store::kv().delete(&unverified_key);
+        crate::store::kv().delete(&unverified_key)?;
         let _ = crate::store::kv().set(&format!("scan.donev2.{library_id}"), b"1".to_vec());
         crate::wasm::enqueue_group_task(library_id)?;
         post_scan_status(cfg, library_id, 0, "verification complete");
@@ -247,7 +247,7 @@ pub fn verify_step(
             // files_to_send — they go to the sidecar this round.
         }
     }
-    let total_batches = (files_to_send.len() + batch_size - 1) / batch_size;
+    let total_batches = files_to_send.len().div_ceil(batch_size);
     crate::wasm::log_info(&format!(
         "verify_step: sending {} files to acoustid sidecar ({} batches of {}, unverified={})",
         files_to_send.len(), total_batches, batch_size, unverified.len()
@@ -505,6 +505,7 @@ pub(super) fn _process_verify_results(
 }
 
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn _complete_verify_job(
     cfg: &Config,
     library_id: i32,

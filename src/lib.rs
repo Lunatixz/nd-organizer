@@ -241,7 +241,7 @@ pub(crate) mod wasm {
 
     impl InitProvider for NdOrganizer {
         fn on_init(&self) -> Result<(), nd_pdk::lifecycle::Error> {
-            let cfg = Config::load().map_err(|e| nd_pdk::lifecycle::Error::new(e))?;
+            let cfg = Config::load().map_err(nd_pdk::lifecycle::Error::new)?;
             log_info(&format!(
                 "nd-organizer v{} init: mode={:?} libraries={:?}",
                 env!("CARGO_PKG_VERSION"),
@@ -440,7 +440,7 @@ pub(crate) mod wasm {
             &self,
             req: SchedulerCallbackRequest,
         ) -> Result<(), nd_pdk::scheduler::Error> {
-            let cfg = Config::load().map_err(|e| nd_pdk::scheduler::Error::new(e))?;
+            let cfg = Config::load().map_err(nd_pdk::scheduler::Error::new)?;
             // Check webhook force-rescan signal on every timer tick (stats or cron).
             // Without this, the signal sits forever if no scheduleCron is configured.
             check_force_rescan(&cfg);
@@ -574,7 +574,7 @@ pub(crate) mod wasm {
             }
             let payload: TaskPayload = serde_json::from_slice(&req.payload)
                 .map_err(|e| nd_pdk::taskworker::Error::new(format!("bad payload: {e}")))?;
-            let cfg = Config::load().map_err(|e| nd_pdk::taskworker::Error::new(e))?;
+            let cfg = Config::load().map_err(nd_pdk::taskworker::Error::new)?;
             let kind = payload.kind.as_str();
             crate::wasm::log_info(&format!(
                 "task execute: kind={}, library={}",
@@ -849,7 +849,7 @@ pub(crate) mod wasm {
                 Ok(msg) => record_task(kind, payload.library_id, "done", msg),
                 Err(e) => record_task(kind, payload.library_id, "failed", e),
             }
-            r.map_err(|e| nd_pdk::taskworker::Error::new(e))
+            r.map_err(nd_pdk::taskworker::Error::new)
         }
     }
 
@@ -992,7 +992,7 @@ pub(crate) mod wasm {
     /// Check if the organize pipeline is active (walk/index/verify/group).
     /// Used by scheduler callbacks to avoid blocking the queue.
     fn is_pipeline_active(cfg: &Config) -> bool {
-        for &library_id in &walk_libraries(&cfg) {
+        for &library_id in &walk_libraries(cfg) {
             if crate::store::kv().get(&format!("scan.walkv2.{library_id}")).ok().flatten().is_some()
                 || crate::store::kv().get(&format!("scan.index_cursor.{library_id}")).ok().flatten().is_some()
                 || crate::store::kv().get(&format!("scan.unverified.{library_id}")).ok().flatten().is_some()

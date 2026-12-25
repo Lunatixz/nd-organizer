@@ -1484,6 +1484,7 @@ pub(super) fn write_acoustic_tags_for(
 /// Fetch lyrics (LRCLIB) for each moved file and write an .lrc / .txt sidecar at
 /// its final location. Best-effort - never fails the run. Returns how many
 /// sidecars were written.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn download_lyrics_for(
     plan: &crate::organizer::GroupPlan,
     files: &[(String, TrackTags)],
