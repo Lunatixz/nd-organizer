@@ -515,7 +515,10 @@ pub fn build_group_plan(
     let mut seen_singles: HashSet<String> = HashSet::new();
     let mut dup_groups: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, (_, t)) in files.iter().enumerate() {
-        if t.track.is_none() || t.title.trim().is_empty() {
+        let Some(track) = t.track else {
+            continue;
+        };
+        if t.title.trim().is_empty() {
             continue;
         }
         let key = format!(
@@ -523,7 +526,7 @@ pub fn build_group_plan(
             norm(&t.album_artist),
             norm(&t.album),
             norm(&t.title),
-            t.track.unwrap()
+            track
         );
         dup_groups.entry(key).or_default().push(i);
     }

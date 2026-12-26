@@ -149,7 +149,7 @@ def is_song(item):
 
 def is_skip_heavy(item):
     """A skip-heavy (low-star) track, per the organizer's published ID set."""
-    return isinstance(item, dict) and item.get("id") in EXCLUDED
+    return isinstance(item, dict) and str(item.get("id", "")) in EXCLUDED
 
 
 def weight_of(item):

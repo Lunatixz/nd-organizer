@@ -470,6 +470,8 @@ def load_log():
             line = line.rstrip("\n")
             if line.startswith("[") and "] " in line:
                 ts, rest = line[1:].split("] ", 1)
+                if " - " not in rest:
+                    continue
                 path, body = rest.split(" - ", 1)
                 entries.append((ts, path, body))
         if len(entries) > MAX_ENTRIES:
@@ -1369,8 +1371,14 @@ def rollback_runs_html():
         set(by_run_keys) | set(hist),
         key=lambda r: (int((hist.get(r) or {}).get("ts") or 0), r),
         reverse=True,
-    )[:25]
-    fetch_keys = [k for r in all_runs for k in by_run_keys.get(r, ())]
+    )[:15]
+    # Cap apply:* detail fetches to at most 200 keys across the newest runs so
+    # large reorganizations never stall the dashboard render (>15s / ~1MB).
+    fetch_keys = []
+    for r in all_runs:
+        rk = by_run_keys.get(r, ())
+        if rk and len(fetch_keys) + len(rk) <= 200:
+            fetch_keys.extend(rk)
     vals = (kv_op("get_many", keys=fetch_keys) or {}).get("values") or {} if fetch_keys else {}
     runs = {}
     for k in fetch_keys:
@@ -1404,11 +1412,14 @@ def rollback_runs_html():
             when = datetime.fromtimestamp(ts, tz=timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M")
         except Exception:
             when = "?"
+        has_undo = bool(by_run_keys.get(run))
         tags = ""
         if run in done:
             tags += "<span class='tag ok'>rolled back</span>"
         elif recs:
             tags += "<span class='tag run'>undoable</span>"
+        elif has_undo:
+            tags += "<span class='tag run'>undoable (summary)</span>"
         else:
             tags += "<span class='tag bad'>expired &mdash; undo data pruned</span>"
         expires = ""
@@ -3228,6 +3239,7 @@ if __name__ == "__main__":
             ("Invalid authentication token supplied", 4)
         assert _as_api_error({"recenttracks": {}}) is None
         assert _as_api_error({"error": {"code": 9, "message": "x"}}) == ("x", 9)
+        assert callable(_backup_mod.radio_db_connect) and _backup_mod.MAX_ENTRIES == MAX_ENTRIES
         print("ok")
         sys.exit(0)
     load_log()

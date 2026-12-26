@@ -73,8 +73,16 @@ COMMON_MOUNTS = ["/music", "/unsorted", "/mnt/music", "/mnt/unsorted", "/data/mu
 
 # Job queue: job_id -> {batches, files, results, processing, created_at}
 _jobs = {}
-# Idempotency cache: "path:mtime" -> result dict
-_results_cache = {}
+# Idempotency cache: "path:mtime" -> result dict (bounded LRU)
+MAX_RESULTS_CACHE = 5000
+_results_cache = collections.OrderedDict()
+
+
+def _cache_put(key, val):
+    _results_cache[key] = val
+    _results_cache.move_to_end(key)
+    while len(_results_cache) > MAX_RESULTS_CACHE:
+        _results_cache.popitem(last=False)
 
 
 def startup_banner():
@@ -140,7 +148,7 @@ def _process_job_file(job_id, entry, apikey):
     # Validate mtime hasn't changed
     if not os.path.exists(path):
         result = {"path": path, "ok": False, "error": "file not found", "transient": True}
-        _results_cache[cache_key] = result
+        _cache_put(cache_key, result)
         return result
     try:
         current_mtime = os.path.getmtime(path)
@@ -149,7 +157,7 @@ def _process_job_file(job_id, entry, apikey):
         # 5-day incident). Compare ints — real changes are seconds-to-days off.
         if abs(int(current_mtime) - mtime) > 1:
             result = {"path": path, "ok": False, "error": f"mtime mismatch: expected {mtime}, got {current_mtime}", "transient": True}
-            _results_cache[cache_key] = result
+            _cache_put(cache_key, result)
             return result
     except OSError:
         pass
@@ -164,7 +172,7 @@ def _process_job_file(job_id, entry, apikey):
         # error string stays visible on the entry.
         result = {"path": path, "ok": True, "matches": [],
                   "fingerprint_error": err or "fingerprint failed"}
-        _results_cache[cache_key] = result
+        _cache_put(cache_key, result)
         return result
 
     res, err = acoustid_lookup(apikey, data.get("duration", 0), data.get("fingerprint", ""))
@@ -178,7 +186,7 @@ def _process_job_file(job_id, entry, apikey):
         # failure. Fingerprint/file errors are cached to avoid re-fpcalc.
         if transient or "api key" in err.lower() or "invalid client" in err.lower():
             return result
-        _results_cache[cache_key] = result
+        _cache_put(cache_key, result)
         return result
     if not res or res.get("status") != "ok":
         msg = res.get("error", {}).get("message", "lookup failed") if res else "no response"
@@ -190,7 +198,7 @@ def _process_job_file(job_id, entry, apikey):
         if ecode == 4 or "api key" in msg.lower() or "429" in msg:
             return {"path": path, "ok": False, "error": msg, "transient": True}
         result = {"path": path, "ok": False, "error": msg}
-        _results_cache[cache_key] = result
+        _cache_put(cache_key, result)
         return result
 
     matches = top_matches(res)
@@ -205,7 +213,7 @@ def _process_job_file(job_id, entry, apikey):
     # Enrich fetches RG on demand via POST /replaygain (plugin-side 7-day
     # cache) when writeReplayGain actually needs it.
     entry_result = {"path": path, "ok": True, "matches": matches}
-    _results_cache[cache_key] = entry_result
+    _cache_put(cache_key, entry_result)
     return entry_result
 
 

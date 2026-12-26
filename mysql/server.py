@@ -160,7 +160,6 @@ def ensure_schema(conn):
 def handle(db, op, body):
     conn = connect(db)
     try:
-        ensure_schema(conn)
         with conn.cursor() as cur:
             if op == "health":
                 cur.execute("SELECT 1")
