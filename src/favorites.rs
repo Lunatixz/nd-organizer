@@ -931,7 +931,14 @@ pub mod host_favorites {
         ));
 
         // Navidrome -> provider (love what's starred but not loved).
+        // Libre.fm rate-limits track.love hard (Cloudflare 429 / 1015): cap
+        // mutations per sync and abort on 429 so we don't spam failed calls.
+        let mut ops = 0usize;
+        let op_cap = if pname == "Libre.fm" { 10 } else { max };
         for song in starred.iter().take(max) {
+            if ops >= op_cap {
+                break;
+            }
             if song.title.trim().is_empty() || song.artist.trim().is_empty() {
                 continue;
             }
@@ -943,6 +950,7 @@ pub mod host_favorites {
             }
             match lastfm_love(cfg, &sk, &song.artist, &song.title) {
                 Ok(_) => {
+                    ops += 1;
                     summary.nav_to_lastfm += 1;
                     crate::wasm::log_info(&format!(
                         "{pname} loved: {} - {}",
@@ -955,6 +963,10 @@ pub mod host_favorites {
                         "love failed {} - {}: {e}",
                         song.artist, song.title
                     ));
+                    if e.contains("429") || e.contains("1015") {
+                        crate::wasm::log_warn(&format!("{pname} rate-limited; deferring remaining loves to next sync"));
+                        break;
+                    }
                 }
             }
         }
@@ -962,6 +974,9 @@ pub mod host_favorites {
         // Bidirectional: unlove on provider what's no longer starred in Navidrome.
         if cfg.favorites_sync_bidirectional {
             for t in loved.iter().take(max) {
+                if ops >= op_cap {
+                    break;
+                }
                 if starred
                     .iter()
                     .any(|s| same_track(&t.title, &t.artist, &t.mbid, s))
@@ -970,6 +985,7 @@ pub mod host_favorites {
                 }
                 match lastfm_unlove(cfg, &sk, &t.artist, &t.title) {
                     Ok(_) => {
+                        ops += 1;
                         summary.nav_to_lastfm += 1;
                         crate::wasm::log_info(&format!(
                             "{pname} unloved: {} - {}",
@@ -982,6 +998,10 @@ pub mod host_favorites {
                             "unlove failed {} - {}: {e}",
                             t.artist, t.title
                         ));
+                        if e.contains("429") || e.contains("1015") {
+                            crate::wasm::log_warn(&format!("{pname} rate-limited; deferring remaining unloves to next sync"));
+                            break;
+                        }
                     }
                 }
             }

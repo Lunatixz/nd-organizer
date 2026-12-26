@@ -445,6 +445,9 @@ pub(crate) mod wasm {
             // Without this, the signal sits forever if no scheduleCron is configured.
             check_force_rescan(&cfg);
             if req.payload == "stats" && cfg.playback_stats_enabled {
+                // Self-heal stalled pipelines (e.g., if a transient MySQL/sidecar
+                // cooldown exhausted a task's 3 quick retries and dropped it).
+                maybe_heal_pipeline(&cfg);
                 // Dedup: skip if a stats task is already pending (KV flag).
                 let pending = crate::store::kv()
                     .get("task.pending.stats")
@@ -989,19 +992,76 @@ pub(crate) mod wasm {
         }
     }
 
-    /// Check if the organize pipeline is active (walk/index/verify/group).
-    /// Used by scheduler callbacks to avoid blocking the queue.
+    /// Check if the organize pipeline is active (walk/index/verify/group/post-group).
+    /// Used by scheduler callbacks to avoid blocking the queue and by the watchdog.
     fn is_pipeline_active(cfg: &Config) -> bool {
         for &library_id in &walk_libraries(cfg) {
-            if crate::store::kv().get(&format!("scan.walkv2.{library_id}")).ok().flatten().is_some()
-                || crate::store::kv().get(&format!("scan.index_cursor.{library_id}")).ok().flatten().is_some()
-                || crate::store::kv().get(&format!("scan.unverified.{library_id}")).ok().flatten().is_some()
-                || crate::store::kv().get(&format!("scan.group_cursor.{library_id}")).ok().flatten().is_some()
-            {
-                return true;
+            for prefix in [
+                "scan.walkv2.",
+                "scan.walkfiles.",
+                "scan.index_cursor.",
+                "scan.unverified.",
+                "scan.verify_job.",
+                "scan.group_cursor.",
+                "plan.stash.",
+                "enrich.stash.",
+                "cleanup.stack.",
+                "scan.singles.",
+            ] {
+                if crate::store::kv()
+                    .get(&format!("{prefix}{library_id}"))
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    return true;
+                }
             }
         }
         false
+    }
+
+    /// Re-arm an active pipeline if no pipeline task has run in the last 300s
+    /// (for instance after a transient MySQL cooldown exhausted a task's 3 retries).
+    fn maybe_heal_pipeline(cfg: &Config) {
+        if !is_pipeline_active(cfg) {
+            return;
+        }
+        let now = crate::state::now_ts();
+        let last_heal = crate::store::kv()
+            .get("pipeline.last_heal")
+            .ok()
+            .flatten()
+            .and_then(|v| String::from_utf8(v).ok())
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        if now - last_heal < 300 {
+            return;
+        }
+        let recent_task = task_log()
+            .as_array()
+            .map(|arr| {
+                arr.iter().any(|entry| {
+                    let kind = entry.get("kind").and_then(|k| k.as_str()).unwrap_or("");
+                    let ts = entry.get("ts").and_then(|t| t.as_i64()).unwrap_or(0);
+                    matches!(
+                        kind,
+                        "walk" | "index" | "verify" | "group" | "plan_move" | "plan_enrich" | "plan_singles" | "cleanup"
+                    ) && now - ts < 300
+                })
+            })
+            .unwrap_or(false);
+        if recent_task {
+            return;
+        }
+        let _ = crate::store::kv().set("pipeline.last_heal", now.to_string().into_bytes());
+        let resumed = resume_pipeline(cfg);
+        if !resumed.is_empty() {
+            log_warn(&format!(
+                "pipeline watchdog: re-armed stalled pipeline for libraries {:?}",
+                resumed
+            ));
+        }
     }
 
     /// True when `minHoursBetweenPasses` allows a new pass to start (0 = always).

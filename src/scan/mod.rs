@@ -857,89 +857,84 @@ pub(super) fn load_unverified(
     library_id: i32,
     indexed_key: &str,
     unverified_key: &str,
-) -> Vec<(String, i64)> {
+) -> Result<Vec<(String, i64)>, String> {
     // Try to load from unverified key: Vec<(String, i64)> (paths + mtimes).
     // Legacy paths-only entries fail this parse and fall through to the
     // recompute, which recovers mtimes from the index (the sidecar validates
     // mtime before fingerprinting) and applies the verified-filter.
-    crate::store::kv()
-        .get(unverified_key)
-        .ok()
-        .flatten()
-        .and_then(|v| serde_json::from_slice::<Vec<(String, i64)>>(&v).ok())
-        .unwrap_or_else(|| {
-            crate::wasm::log_info("verify_step: recomputing unverified list from indexed key");
-            let recompute_start = std::time::SystemTime::now();
-            let recompute_budget = std::time::Duration::from_secs(20);
+    if let Some(v) = crate::store::kv().get(unverified_key)? {
+        if let Ok(list) = serde_json::from_slice::<Vec<(String, i64)>>(&v) {
+            return Ok(list);
+        }
+    }
 
-            let file_list: Vec<(String, i64)> = match crate::store::kv()
-                .get(indexed_key)
-                .ok()
-                .flatten()
-                .and_then(|v| serde_json::from_slice(&v).ok())
-            {
-                Some(list) => list,
-                None => return vec![],
-            };
+    crate::wasm::log_info("verify_step: recomputing unverified list from indexed key");
+    let recompute_start = std::time::SystemTime::now();
+    let recompute_budget = std::time::Duration::from_secs(20);
 
-            if past(recompute_start, recompute_budget) {
-                crate::wasm::log_warn("verify_step: recompute budget exceeded after loading indexed list");
-                return vec![];
-            }
+    let Some(v) = crate::store::kv().get(indexed_key)? else {
+        return Ok(vec![]);
+    };
+    let file_list: Vec<(String, i64)> = match serde_json::from_slice(&v) {
+        Ok(list) => list,
+        Err(_) => return Ok(vec![]),
+    };
 
-            let file_keys: Vec<String> = file_list.iter().map(|(rel, _)| file_key(library_id, rel)).collect();
-            let batch_size_kv = 500;
-            let mut verified_set: std::collections::HashSet<String> = std::collections::HashSet::new();
-            for chunk in file_keys.chunks(batch_size_kv) {
-                if past(recompute_start, recompute_budget) {
-                    break;
-                }
-                if let Ok(entries) = crate::store::kv().get_many(chunk.to_vec()) {
-                    for (k, v) in entries {
-                        if let Ok(val) = serde_json::from_slice::<Value>(&v) {
-                            if let Some(tags) = val.get("tags") {
-                                if !tags.is_null() {
-                                    let t = serde_json::from_value::<TrackTags>(tags.clone()).ok();
-                                    // Placeholder artist/album_artist (missing, Unknown...,
-                                    // ????-style, VA markers, bracketed forms of any of
-                                    // those) → keep re-fingerprinting until MusicBrainz
-                                    // identifies the file. Any recording/release/artist
-                                    // mbid on it means the match already happened — that
-                                    // is the "unless MB says it is" exemption: more
-                                    // fingerprints would just return the same cached
-                                    // result, and the artist fill that could happen from
-                                    // it already ran. Unparseable KV entries count as
-                                    // placeholder (same as the old missing-field default).
-                                    let force_unknown = crate::organizer::force_unknown_artist(cfg, t.as_ref());
+    if past(recompute_start, recompute_budget) {
+        return Err("verify_step: recompute budget exceeded after loading indexed list".into());
+    }
 
-                                    if !force_unknown
-                                        && !cfg.force_fingerprint
-                                        && t.as_ref().is_some_and(|t| !t.mbid_album.is_empty())
-                                    {
-                                        verified_set.insert(k);
-                                        continue;
-                                    }
-                                    if !force_unknown && tags.get("_acoustid_checked").and_then(|v| v.as_bool()).unwrap_or(false) {
-                                        verified_set.insert(k);
-                                    }
-                                }
-                            }
+    let file_keys: Vec<String> = file_list.iter().map(|(rel, _)| file_key(library_id, rel)).collect();
+    let batch_size_kv = 500;
+    let mut verified_set: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for chunk in file_keys.chunks(batch_size_kv) {
+        if past(recompute_start, recompute_budget) {
+            return Err("verify_step: recompute budget exceeded while checking index".into());
+        }
+        let entries = crate::store::kv().get_many(chunk.to_vec())?;
+        for (k, v) in entries {
+            if let Ok(val) = serde_json::from_slice::<Value>(&v) {
+                if let Some(tags) = val.get("tags") {
+                    if !tags.is_null() {
+                        let t = serde_json::from_value::<TrackTags>(tags.clone()).ok();
+                        // Placeholder artist/album_artist (missing, Unknown...,
+                        // ????-style, VA markers, bracketed forms of any of
+                        // those) → keep re-fingerprinting until MusicBrainz
+                        // identifies the file. Any recording/release/artist
+                        // mbid on it means the match already happened — that
+                        // is the "unless MB says it is" exemption: more
+                        // fingerprints would just return the same cached
+                        // result, and the artist fill that could happen from
+                        // it already ran. Unparseable KV entries count as
+                        // placeholder (same as the old missing-field default).
+                        let force_unknown = crate::organizer::force_unknown_artist(cfg, t.as_ref());
+
+                        if !force_unknown
+                            && !cfg.force_fingerprint
+                            && t.as_ref().is_some_and(|t| !t.mbid_album.is_empty())
+                        {
+                            verified_set.insert(k);
+                            continue;
+                        }
+                        if !force_unknown && tags.get("_acoustid_checked").and_then(|v| v.as_bool()).unwrap_or(false) {
+                            verified_set.insert(k);
                         }
                     }
                 }
             }
+        }
+    }
 
-            let list: Vec<(String, i64)> = file_list.iter().filter(|(rel, _)| {
-                !verified_set.contains(&file_key(library_id, rel))
-            }).cloned().collect();
-            crate::wasm::log_info(&format!(
-                "verify_step: recompute done in {:?}, {} unverified of {} total (checked {}/{})",
-                since(recompute_start), list.len(), file_list.len(),
-                verified_set.len(), file_keys.len()
-            ));
-            let _ = crate::store::kv().set(unverified_key, serde_json::to_vec(&list).unwrap_or_default());
-            list
-        })
+    let list: Vec<(String, i64)> = file_list.iter().filter(|(rel, _)| {
+        !verified_set.contains(&file_key(library_id, rel))
+    }).cloned().collect();
+    crate::wasm::log_info(&format!(
+        "verify_step: recompute done in {:?}, {} unverified of {} total (checked {}/{})",
+        since(recompute_start), list.len(), file_list.len(),
+        verified_set.len(), file_keys.len()
+    ));
+    let _ = crate::store::kv().set(unverified_key, serde_json::to_vec(&list).unwrap_or_default());
+    Ok(list)
 }
 
 mod verify;

@@ -92,7 +92,7 @@ pub fn verify_step(
                 let _ = crate::store::kv().delete(&format!("scan.verify_poll.{library_id}"));
 
                 // Job completed — load unverified list and process results
-                let unverified = load_unverified(cfg, library_id, &indexed_key, &unverified_key);
+                let unverified = load_unverified(cfg, library_id, &indexed_key, &unverified_key)?;
                 let results_url = format!("{}/job-results?job_id={}", acoustid_url, existing_id);
                 let req = host::http::HTTPRequest {
                     method: "GET".into(),
@@ -134,7 +134,7 @@ pub fn verify_step(
 
     // No active job — load unverified list and send batches.
     // Use cursor to send only the next 500 entries, avoiding loading the full list.
-    let mut unverified = load_unverified(cfg, library_id, &indexed_key, &unverified_key);
+    let mut unverified = load_unverified(cfg, library_id, &indexed_key, &unverified_key)?;
 
     // Set total for ETA calculation.
     let _ = crate::store::kv().set(&format!("scan.verify_total.{library_id}"), unverified.len().to_string().into_bytes());
