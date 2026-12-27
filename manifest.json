@@ -135,7 +135,7 @@
           "type": "string",
           "title": "Log webhook URL",
           "default": "http://nd-organizer-webhook:8099",
-          "description": "Optional. URL of the nd-organizer webhook dashboard sidecar (e.g. http://nd-organizer-webhook:8099 on the shared Docker network). Each run's report and status are POSTed here as plain text - use a hosted log/notifier (ntfy, Gotify, Discord webhook, Loki push endpoint, ...) if you prefer. The plugin settings UI cannot render links; open this service's own dashboard/URL to view the log."
+          "description": "Optional URL of the nd-organizer webhook dashboard (e.g. http://nd-organizer-webhook:8099). Receives run status, heartbeats, and powers the web UI."
         },
         "logWebhookToken": {
           "type": "string",
@@ -246,7 +246,7 @@
           "type": "string",
           "title": "Filler keywords",
           "default": "intro,outro,interlude,transition,prelude,postlude,christmas,commercial,skit,instrumental,interview,classical,karaoke,comedy",
-          "description": "Comma-separated keywords. A track whose title matches one is dropped from the lists enabled below (suggested/shuffled, playlists, now playing; albums and searches are kept whole unless you turn those on). Use genre:prefix to match genre instead of title (e.g. 'genre:christmas,genre:holiday'). Files are never moved."
+          "description": "Comma-separated keywords (e.g. intro,outro,skit) used to filter filler tracks when keywordFilterEnabled is on."
         },
         "playbackStatsEnabled": {
           "type": "boolean",
@@ -330,7 +330,7 @@
             "none"
           ],
           "default": "lessThanHalf",
-          "description": "How much skip-heavy content may appear in queued lists: 'none' keeps everything (just weight-sorted); 'exclude' removes it entirely; 'third' / 'lessThanHalf' (default) / 'half' cap the fraction. A song counts as skip-heavy when you've skipped it more often than you've ever played it in full (after a few listens)."
+          "description": "How the filter proxy handles skip-heavy tracks: exclude, third, lessThanHalf, half, or none (no limiting)."
         },
         "skipHeavyRatio": {
           "type": "number",
@@ -338,7 +338,7 @@
           "minimum": 0,
           "maximum": 1,
           "default": 0.6,
-          "description": "A song becomes 'skip-heavy' (the type limited in your queues) when it meets a clear threshold: after at least 3 interactions, skips make up this fraction or more and you have skipped it more times than you have ever played it in full. 0.6 = skipped 60%+ of the time, and skipped more often than fully played. If you start listening to it fully again, earlier skips are forgiven and the flag clears automatically."
+          "description": "Fraction of interactions (after >= 3 plays/skips) that marks a track 'skip-heavy' for queue limiting (e.g. 0.5 = skipped half the time)."
         },
         "filterUrl": {
           "type": "string",
@@ -350,7 +350,7 @@
           "type": "boolean",
           "title": "Enable star rating + playcount tracking",
           "default": true,
-          "description": "Observes each listen's playback percentage and derives a 0-5 star rating (half-star steps). Rating is kept in the plugin's own storage (use persistenceBackend=mysql for durable external storage) and published to Navidrome's native rating via setRating (and to the file's FMPS/RATING/LOVED tags when writePlaycount is on)."
+          "description": "Derive 0-5 star ratings (half-star steps) from play/skip behavior and loved status. Feeds Navidrome ratings and optional outbound sync."
         },
         "starHalfPlayPercent": {
           "type": "integer",
@@ -380,7 +380,7 @@
           "type": "boolean",
           "title": "Scrobble full plays to Last.fm",
           "default": false,
-          "description": "Scrobble full listens (>= starFullPlayPercent) to Last.fm so its playcount grows. DUPLICATE WARNING: if Navidrome's own Last.fm scrobbler or a player scrobbler is also running, plays will be double-counted. Disable Navidrome's built-in Last.fm scrobbler before enabling this. RECOMMENDATION: enable BOTH lastfmScrobble AND listenbrainzScrobble for full coverage across both platforms. For deduplication across multiple sources, use the multi-scrobbler project (github.com/foxxmd/multi-scrobbler) instead."
+          "description": "Scrobble full listens (>= starFullPlayPercent) to Last.fm/Libre.fm. Turn off if Navidrome's own scrobbler or multi-scrobbler is active to avoid duplicate plays."
         },
         "lastfmImportPlaycount": {
           "type": "boolean",
@@ -456,7 +456,7 @@
           "type": "string",
           "title": "Restore from backup zip",
           "default": "",
-          "description": "Path to a backup zip as seen by the webhook sidecar (e.g. /music/nd-organizer-backups/nd-organizer-backup-20261109-234005.zip). To restore: disable this plugin, set the path, save - the restore starts within a minute, replaces KV and config from the zip, then clears this field. The result appears in the webhook dashboard's Activity; re-enable the plugin afterwards."
+          "description": "Absolute path to a backup .zip as seen by the webhook sidecar (e.g. /music/backups/nd-organizer-backup-20261109.zip). Disable the plugin before restoring."
         },
         "folderSchema": {
           "type": "string",
@@ -562,7 +562,7 @@
         "acoustidUrl": {
           "type": "string",
           "title": "AcoustID fingerprint sidecar URL",
-          "description": "URL of the AcoustID Docker sidecar (acoustid/ in this repo). Pre-set to http://nd-organizer-acoustid:8097 (the shared-network container name) - only change it if your sidecar lives elsewhere. The sidecar fingerprints files so songs without an MBID/ISRC can be accurately paired to their album. Clear the field to skip AcoustID.",
+          "description": "URL of the AcoustID Docker sidecar (default http://nd-organizer-acoustid:8097 on the shared Docker network). Used for fingerprinting and ReplayGain.",
           "default": "http://nd-organizer-acoustid:8097"
         },
         "primarySource": {
@@ -972,13 +972,13 @@
           ],
           "title": "Move to library",
           "default": "",
-          "description": "Path or name of the library to move processed albums into. Leave empty to keep albums in their current library. Match must be exact (e.g. '/music' or 'Music'). Check the warnings panel for available libraries. If this library is not also listed under 'Organize specific libraries only', it is treated as read-only for moves: it still gets full metadata enrichment, duplicate reports, and empty-folder cleanup, but its files are never moved or renamed. Exception: with a 'Force re-fingerprint' option enabled, confirmed AcoustID matches that correct an artist name also re-file the affected folders and files in this library to match — run a dry pass first to review the moves."
+          "description": "Target library path or name for processed albums (e.g. '/music' or 'Music Library'). Leave empty to keep albums in place. Must match a Navidrome library exactly."
         },
         "enableLibraryRename": {
           "type": "boolean",
           "title": "Enable renaming/moving within the destination library",
           "default": false,
-          "description": "Allow the background metadata refresh to rename and move files inside the destination library (Move to library). Off by default: the destination library stays read-only for moves. Requires apply mode; with it on, confirmed metadata corrections re-file folders and files in that library. After moves, Navidrome, AudioMuse, and Lidarr rescans are triggered automatically."
+          "description": "Allow background metadata refresh to rename/move files inside the destination library (moveDestinationLibrary). Off by default for safety."
         },
         "libraries": {
           "type": "string",
@@ -997,7 +997,7 @@
           "type": "boolean",
           "title": "Delete folders with no audio files",
           "default": false,
-          "description": "After organizing, sidecar-only leftover folders (nfo/images/cue left behind by a rename) are merged into the matching album folder automatically. Additionally, with this toggle on, any folder still holding no audio files is deleted. Handles empty folders AND folders left behind after moves. Apply mode only; dry-run reports what would happen. Never touches the library root or excluded paths."
+          "description": "Merge sidecar-only leftover folders (nfo/images/cue left after renames) into their matching album folder during cleanup."
         },
         "parseFilenames": {
           "type": "boolean",
@@ -1138,7 +1138,7 @@
           "type": "boolean",
           "title": "Scrobble to ListenBrainz",
           "default": false,
-          "description": "Scrobble full listens (>= starFullPlayPercent) to ListenBrainz and push track/album/artist ratings. DUPLICATE WARNING: if Navidrome's own ListenBrainz scrobbler is also running, plays will be double-counted. Disable it before enabling this. RECOMMENDATION: enable BOTH lastfmScrobble AND listenbrainzScrobble for full coverage across both platforms. Uses the same token as musicbrainzToken (MusicBrainz ecosystem, same account). For deduplication across multiple sources, use multi-scrobbler (github.com/foxxmd/multi-scrobbler) instead."
+          "description": "Scrobble full listens (>= starFullPlayPercent) and push ratings to ListenBrainz. Turn off if Navidrome's built-in ListenBrainz scrobbler is active to avoid duplicates."
         },
         "listenbrainzUser": {
           "type": "string",
@@ -1164,7 +1164,7 @@
               "title": "Libre.fm (open-source)"
             }
           ],
-          "description": "Which scrobble service to use. Off = no provider-based scrobbling (recommended when Navidrome's own scrobbler already runs). lastfmScrobble can still force Last.fm scrobbles, and listenbrainzScrobble gates ListenBrainz independently. Last.fm is the most popular; Libre.fm is a free open-source alternative with the same API. Both use the same credentials (lastfmApiKey/lastfmUser/lastfmApiSecret). Selecting Libre.fm just changes the API backend."
+          "description": "Provider for scrobbling and favorites sync ('none', 'lastfm', or 'librefm'). Keep 'none' if Navidrome's built-in scrobbler already runs."
         },
         "essentiaUrl": {
           "type": "string",
@@ -1200,13 +1200,13 @@
           "type": "boolean",
           "title": "Force re-fingerprint all files",
           "default": false,
-          "description": "Re-fingerprint ALL files via AcoustID even if they already have a MusicBrainz ID. Use this to refresh identity verification across the entire library. A confirmed match (score at or above minConfidence) also fills placeholder track artists (missing / 'Unknown...' / 'Various Artists'), and when every track of an album resolves to one artist the album artist, folder and file names are corrected to match — including inside the 'Move to library' destination, which is otherwise never moved or renamed. Requires acoustidUrl."
+          "description": "Re-fingerprint ALL files via AcoustID even if they already have an MBID. Slow — use temporarily to refresh identity verification, then turn off."
         },
         "forceRefingerprintUnknownArtist": {
           "type": "boolean",
           "title": "Force re-fingerprint tracks with unknown artist",
           "default": false,
-          "description": "Re-fingerprint tracks where either artist or album_artist is missing meta or contains 'Unknown' (e.g. 'Unknown Artist', 'Unknown Artist (Live)', 'Various Artists'). After AcoustID identifies the track, the artist is filled in and the file joins the normal organize pipeline; when every track of an album resolves to one artist, the album artist, folder and file names are corrected to match — including inside the 'Move to library' destination, which is otherwise never moved or renamed. Requires acoustidUrl."
+          "description": "Re-fingerprint tracks whose artist or album artist is missing or contains 'Unknown'. Lighter than forceFingerprint for cleaning up unidentified files."
         },
         "verifyInstrumental": {
           "type": "boolean",
@@ -1340,28 +1340,47 @@
               "scope": "#/properties/mode"
             },
             {
-              "type": "Control",
-              "scope": "#/properties/runOnStartup"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/scheduleCron"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/minHoursBetweenPasses"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/maxAlbumsPerRun"
+              "type": "HorizontalLayout",
+              "elements": [
+                {
+                  "type": "Control",
+                  "scope": "#/properties/runOnStartup"
+                },
+                {
+                  "type": "Control",
+                  "scope": "#/properties/runOnlyWhenIdle"
+                }
+              ]
             },
             {
               "type": "HorizontalLayout",
               "elements": [
                 {
                   "type": "Control",
-                  "scope": "#/properties/albumsPerTask"
+                  "scope": "#/properties/scheduleCron"
                 },
+                {
+                  "type": "Control",
+                  "scope": "#/properties/minHoursBetweenPasses"
+                }
+              ]
+            },
+            {
+              "type": "HorizontalLayout",
+              "elements": [
+                {
+                  "type": "Control",
+                  "scope": "#/properties/maxAlbumsPerRun"
+                },
+                {
+                  "type": "Control",
+                  "scope": "#/properties/albumsPerTask"
+                }
+              ]
+            },
+            {
+              "type": "HorizontalLayout",
+              "elements": [
                 {
                   "type": "Control",
                   "scope": "#/properties/filesPerScanTask"
@@ -1371,10 +1390,28 @@
                   "scope": "#/properties/maxScanEntries"
                 }
               ]
+            }
+          ]
+        },
+        {
+          "type": "Group",
+          "label": "Libraries",
+          "elements": [
+            {
+              "type": "Label",
+              "text": "Available libraries are listed in the warnings panel (set mode=dryRun, save, then check). Copy the path or name exactly as shown."
             },
             {
               "type": "Control",
-              "scope": "#/properties/runOnlyWhenIdle"
+              "scope": "#/properties/libraries"
+            },
+            {
+              "type": "Control",
+              "scope": "#/properties/moveDestinationLibrary"
+            },
+            {
+              "type": "Control",
+              "scope": "#/properties/enableLibraryRename"
             }
           ]
         },
@@ -1400,28 +1437,47 @@
                 {
                   "type": "Control",
                   "scope": "#/properties/variousFolder"
-                },
-                {
-                  "type": "Control",
-                  "scope": "#/properties/singlesFolder"
                 }
               ]
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/nestBucketsUnderVarious"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/singlesUnderArtist"
             },
             {
               "type": "Control",
               "scope": "#/properties/singlesEnabled"
             },
             {
+              "type": "HorizontalLayout",
+              "elements": [
+                {
+                  "type": "Control",
+                  "scope": "#/properties/singlesFolder",
+                  "rule": {
+                    "effect": "SHOW",
+                    "condition": {
+                      "scope": "#/properties/singlesEnabled",
+                      "schema": {
+                        "const": true
+                      }
+                    }
+                  }
+                },
+                {
+                  "type": "Control",
+                  "scope": "#/properties/incompleteAlbumMinTracks",
+                  "rule": {
+                    "effect": "SHOW",
+                    "condition": {
+                      "scope": "#/properties/singlesEnabled",
+                      "schema": {
+                        "const": true
+                      }
+                    }
+                  }
+                }
+              ]
+            },
+            {
               "type": "Control",
-              "scope": "#/properties/incompleteAlbumMinTracks",
+              "scope": "#/properties/singlesUnderArtist",
               "rule": {
                 "effect": "SHOW",
                 "condition": {
@@ -1433,20 +1489,34 @@
               }
             },
             {
-              "type": "Control",
-              "scope": "#/properties/preserveRecordingType"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/classifyFromMB"
+              "type": "HorizontalLayout",
+              "elements": [
+                {
+                  "type": "Control",
+                  "scope": "#/properties/nestBucketsUnderVarious"
+                },
+                {
+                  "type": "Control",
+                  "scope": "#/properties/preserveRecordingType"
+                }
+              ]
             },
             {
               "type": "HorizontalLayout",
               "elements": [
                 {
                   "type": "Control",
-                  "scope": "#/properties/renameSidecars"
+                  "scope": "#/properties/classifyFromMB"
                 },
+                {
+                  "type": "Control",
+                  "scope": "#/properties/renameSidecars"
+                }
+              ]
+            },
+            {
+              "type": "HorizontalLayout",
+              "elements": [
                 {
                   "type": "Control",
                   "scope": "#/properties/pruneEmptyDirs"
@@ -1454,7 +1524,12 @@
                 {
                   "type": "Control",
                   "scope": "#/properties/skipHiddenFiles"
-                },
+                }
+              ]
+            },
+            {
+              "type": "HorizontalLayout",
+              "elements": [
                 {
                   "type": "Control",
                   "scope": "#/properties/cleanupNoAudioFolders"
@@ -1466,24 +1541,34 @@
               ]
             },
             {
-              "type": "Control",
-              "scope": "#/properties/illegalCharReplacement"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/maxNameLength"
+              "type": "HorizontalLayout",
+              "elements": [
+                {
+                  "type": "Control",
+                  "scope": "#/properties/illegalCharReplacement"
+                },
+                {
+                  "type": "Control",
+                  "scope": "#/properties/maxNameLength"
+                }
+              ]
             },
             {
               "type": "Control",
               "scope": "#/properties/excludePaths"
             },
             {
-              "type": "Control",
-              "scope": "#/properties/detectDuplicates"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/trimMissingDays"
+              "type": "HorizontalLayout",
+              "elements": [
+                {
+                  "type": "Control",
+                  "scope": "#/properties/detectDuplicates"
+                },
+                {
+                  "type": "Control",
+                  "scope": "#/properties/trimMissingDays"
+                }
+              ]
             },
             {
               "type": "HorizontalLayout",
@@ -1498,12 +1583,12 @@
                   "options": {
                     "format": "password"
                   }
-                },
-                {
-                  "type": "Control",
-                  "scope": "#/properties/navidromeUrl"
                 }
               ]
+            },
+            {
+              "type": "Control",
+              "scope": "#/properties/navidromeUrl"
             }
           ]
         },
@@ -1512,12 +1597,17 @@
           "label": "Metadata & tags",
           "elements": [
             {
-              "type": "Control",
-              "scope": "#/properties/primarySource"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/genreSource"
+              "type": "HorizontalLayout",
+              "elements": [
+                {
+                  "type": "Control",
+                  "scope": "#/properties/primarySource"
+                },
+                {
+                  "type": "Control",
+                  "scope": "#/properties/genreSource"
+                }
+              ]
             },
             {
               "type": "HorizontalLayout",
@@ -1533,27 +1623,50 @@
               ]
             },
             {
-              "type": "Control",
-              "scope": "#/properties/overwriteExistingTags"
+              "type": "HorizontalLayout",
+              "elements": [
+                {
+                  "type": "Control",
+                  "scope": "#/properties/overwriteExistingTags"
+                },
+                {
+                  "type": "Control",
+                  "scope": "#/properties/autoTagFromMB"
+                }
+              ]
             },
             {
               "type": "Control",
-              "scope": "#/properties/autoTagFromMB"
+              "scope": "#/properties/writeReplayGain"
             },
             {
               "type": "HorizontalLayout",
               "elements": [
                 {
                   "type": "Control",
-                  "scope": "#/properties/writeReplayGain"
+                  "scope": "#/properties/replayGainMode",
+                  "rule": {
+                    "effect": "SHOW",
+                    "condition": {
+                      "scope": "#/properties/writeReplayGain",
+                      "schema": {
+                        "const": true
+                      }
+                    }
+                  }
                 },
                 {
                   "type": "Control",
-                  "scope": "#/properties/replayGainMode"
-                },
-                {
-                  "type": "Control",
-                  "scope": "#/properties/replayGainReference"
+                  "scope": "#/properties/replayGainReference",
+                  "rule": {
+                    "effect": "SHOW",
+                    "condition": {
+                      "scope": "#/properties/writeReplayGain",
+                      "schema": {
+                        "const": true
+                      }
+                    }
+                  }
                 }
               ]
             }
@@ -1568,12 +1681,35 @@
               "scope": "#/properties/metaRefreshEnabled"
             },
             {
-              "type": "Control",
-              "scope": "#/properties/metaRefreshCron"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/metaRefreshCooldownDays"
+              "type": "HorizontalLayout",
+              "elements": [
+                {
+                  "type": "Control",
+                  "scope": "#/properties/metaRefreshCron",
+                  "rule": {
+                    "effect": "SHOW",
+                    "condition": {
+                      "scope": "#/properties/metaRefreshEnabled",
+                      "schema": {
+                        "const": true
+                      }
+                    }
+                  }
+                },
+                {
+                  "type": "Control",
+                  "scope": "#/properties/metaRefreshCooldownDays",
+                  "rule": {
+                    "effect": "SHOW",
+                    "condition": {
+                      "scope": "#/properties/metaRefreshEnabled",
+                      "schema": {
+                        "const": true
+                      }
+                    }
+                  }
+                }
+              ]
             }
           ]
         },
@@ -1591,16 +1727,21 @@
                 {
                   "type": "Control",
                   "scope": "#/properties/writeCoverJpg"
-                },
-                {
-                  "type": "Control",
-                  "scope": "#/properties/overwriteArt"
                 }
               ]
             },
             {
-              "type": "Control",
-              "scope": "#/properties/artworkSource"
+              "type": "HorizontalLayout",
+              "elements": [
+                {
+                  "type": "Control",
+                  "scope": "#/properties/overwriteArt"
+                },
+                {
+                  "type": "Control",
+                  "scope": "#/properties/artworkSource"
+                }
+              ]
             },
             {
               "type": "HorizontalLayout",
@@ -1635,12 +1776,175 @@
           "label": "Lyrics",
           "elements": [
             {
-              "type": "Control",
-              "scope": "#/properties/lyricsSource"
+              "type": "HorizontalLayout",
+              "elements": [
+                {
+                  "type": "Control",
+                  "scope": "#/properties/lyricsSource"
+                },
+                {
+                  "type": "Control",
+                  "scope": "#/properties/lyricsFormat"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "Group",
+          "label": "AcoustID (fingerprint sidecar)",
+          "elements": [
+            {
+              "type": "Label",
+              "text": "Fingerprint sidecar (Docker) - verifies songs without an MBID/ISRC so they can be paired to their album."
             },
             {
               "type": "Control",
-              "scope": "#/properties/lyricsFormat"
+              "scope": "#/properties/acoustidMode"
+            },
+            {
+              "type": "HorizontalLayout",
+              "elements": [
+                {
+                  "type": "Control",
+                  "scope": "#/properties/acoustidUrl",
+                  "rule": {
+                    "effect": "SHOW",
+                    "condition": {
+                      "scope": "#/properties/acoustidMode",
+                      "schema": {
+                        "enum": [
+                          "lookup",
+                          "fingerprint"
+                        ]
+                      }
+                    }
+                  }
+                },
+                {
+                  "type": "Control",
+                  "scope": "#/properties/acoustidApiKey",
+                  "options": {
+                    "format": "password"
+                  },
+                  "rule": {
+                    "effect": "SHOW",
+                    "condition": {
+                      "scope": "#/properties/acoustidMode",
+                      "schema": {
+                        "enum": [
+                          "lookup",
+                          "fingerprint"
+                        ]
+                      }
+                    }
+                  }
+                }
+              ]
+            },
+            {
+              "type": "Control",
+              "scope": "#/properties/acoustidSubmit",
+              "rule": {
+                "effect": "SHOW",
+                "condition": {
+                  "scope": "#/properties/acoustidMode",
+                  "schema": {
+                    "enum": [
+                      "lookup",
+                      "fingerprint"
+                    ]
+                  }
+                }
+              }
+            },
+            {
+              "type": "Label",
+              "text": "Identity verification uses this sidecar for files without a MusicBrainz ID/ISRC."
+            },
+            {
+              "type": "Control",
+              "scope": "#/properties/verifyIdentity",
+              "rule": {
+                "effect": "SHOW",
+                "condition": {
+                  "scope": "#/properties/acoustidMode",
+                  "schema": {
+                    "enum": [
+                      "lookup",
+                      "fingerprint"
+                    ]
+                  }
+                }
+              }
+            },
+            {
+              "type": "HorizontalLayout",
+              "elements": [
+                {
+                  "type": "Control",
+                  "scope": "#/properties/forceFingerprint",
+                  "rule": {
+                    "effect": "SHOW",
+                    "condition": {
+                      "scope": "#/properties/acoustidMode",
+                      "schema": {
+                        "enum": [
+                          "lookup",
+                          "fingerprint"
+                        ]
+                      }
+                    }
+                  }
+                },
+                {
+                  "type": "Control",
+                  "scope": "#/properties/forceRefingerprintUnknownArtist",
+                  "rule": {
+                    "effect": "SHOW",
+                    "condition": {
+                      "scope": "#/properties/acoustidMode",
+                      "schema": {
+                        "enum": [
+                          "lookup",
+                          "fingerprint"
+                        ]
+                      }
+                    }
+                  }
+                }
+              ]
+            },
+            {
+              "type": "HorizontalLayout",
+              "elements": [
+                {
+                  "type": "Control",
+                  "scope": "#/properties/minConfidence",
+                  "rule": {
+                    "effect": "SHOW",
+                    "condition": {
+                      "scope": "#/properties/verifyIdentity",
+                      "schema": {
+                        "const": true
+                      }
+                    }
+                  }
+                },
+                {
+                  "type": "Control",
+                  "scope": "#/properties/skipUnverified",
+                  "rule": {
+                    "effect": "SHOW",
+                    "condition": {
+                      "scope": "#/properties/verifyIdentity",
+                      "schema": {
+                        "const": true
+                      }
+                    }
+                  }
+                }
+              ]
             }
           ]
         },
@@ -1663,217 +1967,11 @@
         },
         {
           "type": "Group",
-          "label": "AcoustID (fingerprint sidecar)",
-          "elements": [
-            {
-              "type": "Label",
-              "text": "Fingerprint sidecar (Docker) - verifies songs without an MBID/ISRC so they can be paired to their album."
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/acoustidMode"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/acoustidUrl"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/acoustidApiKey",
-              "options": {
-                "format": "password"
-              }
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/acoustidSubmit"
-            },
-            {
-              "type": "Label",
-              "text": "Identity verification uses this sidecar for files without a MusicBrainz ID/ISRC."
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/verifyIdentity"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/forceFingerprint"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/forceRefingerprintUnknownArtist"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/minConfidence",
-              "rule": {
-                "effect": "SHOW",
-                "condition": {
-                  "scope": "#/properties/verifyIdentity",
-                  "schema": {
-                    "const": true
-                  }
-                }
-              }
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/skipUnverified",
-              "rule": {
-                "effect": "SHOW",
-                "condition": {
-                  "scope": "#/properties/verifyIdentity",
-                  "schema": {
-                    "const": true
-                  }
-                }
-              }
-            }
-          ]
-        },
-        {
-          "type": "Group",
-          "label": "Scrobble & Favorites",
-          "elements": [
-            {
-              "type": "Label",
-              "text": "Scrobble, playcounts, star-ratings and favorites sync. Choose your scrobble provider below - the username/password/secret fields apply to whichever provider is selected (Last.fm or Libre.fm). TIP: enable BOTH lastfmScrobble AND listenbrainzScrobble for full coverage. For dedup across multiple sources, use multi-scrobbler (github.com/foxxmd/multi-scrobbler)."
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/historySyncEnabled"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/historySyncSources"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/historySyncPush"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/historySyncMinutes"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/librefmUser"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/librefmPassword",
-              "options": {
-                "format": "password"
-              }
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/librefmApiKey",
-              "options": {
-                "format": "password"
-              }
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/librefmApiSecret",
-              "options": {
-                "format": "password"
-              }
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/librefmSessionKey",
-              "options": {
-                "format": "password"
-              }
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/scrobbleProvider"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/lastfmApiKey",
-              "description": "API key for Last.fm (or Libre.fm API key if scrobble provider is Libre.fm)",
-              "options": {
-                "format": "password"
-              }
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/lastfmApiSecret",
-              "options": {
-                "format": "password"
-              },
-              "description": "API secret for Last.fm (optional for Libre.fm)"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/lastfmUser",
-              "description": "Username for Last.fm (or Libre.fm username if scrobble provider is Libre.fm)"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/lastfmPassword",
-              "options": {
-                "format": "password"
-              },
-              "description": "Password for Last.fm (or Libre.fm session key if scrobble provider is Libre.fm)"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/lastfmScrobble"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/listenbrainzScrobble"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/listenbrainzUser",
-              "description": "ListenBrainz username (defaults to lastfmUser if empty)"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/lastfmImportPlaycount"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/favoritesSyncLastfm"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/favoritesSyncMax"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/favoritesSyncMinutes"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/favoritesSyncBidirectional"
-            }
-          ]
-        },
-        {
-          "type": "Group",
           "label": "Lidarr",
           "elements": [
             {
               "type": "Label",
               "text": "Tracked-artist metadata, naming schema and force-search for incomplete monitored albums."
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/lidarrUrl"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/lidarrApiKey",
-              "options": {
-                "format": "password"
-              }
             },
             {
               "type": "Control",
@@ -1884,38 +1982,119 @@
               "elements": [
                 {
                   "type": "Control",
-                  "scope": "#/properties/writeTagsForTracked"
+                  "scope": "#/properties/lidarrUrl",
+                  "rule": {
+                    "effect": "SHOW",
+                    "condition": {
+                      "scope": "#/properties/lidarrMode",
+                      "schema": {
+                        "enum": [
+                          "metadataOnly",
+                          "metadataPlusRescan"
+                        ]
+                      }
+                    }
+                  }
                 },
                 {
                   "type": "Control",
-                  "scope": "#/properties/lidarrForceSearchIncomplete"
-                },
-                {
-                  "type": "Control",
-                  "scope": "#/properties/useLidarrNamingSchema"
+                  "scope": "#/properties/lidarrApiKey",
+                  "options": {
+                    "format": "password"
+                  },
+                  "rule": {
+                    "effect": "SHOW",
+                    "condition": {
+                      "scope": "#/properties/lidarrMode",
+                      "schema": {
+                        "enum": [
+                          "metadataOnly",
+                          "metadataPlusRescan"
+                        ]
+                      }
+                    }
+                  }
                 }
               ]
+            },
+            {
+              "type": "HorizontalLayout",
+              "elements": [
+                {
+                  "type": "Control",
+                  "scope": "#/properties/writeTagsForTracked",
+                  "rule": {
+                    "effect": "SHOW",
+                    "condition": {
+                      "scope": "#/properties/lidarrMode",
+                      "schema": {
+                        "enum": [
+                          "metadataOnly",
+                          "metadataPlusRescan"
+                        ]
+                      }
+                    }
+                  }
+                },
+                {
+                  "type": "Control",
+                  "scope": "#/properties/lidarrForceSearchIncomplete",
+                  "rule": {
+                    "effect": "SHOW",
+                    "condition": {
+                      "scope": "#/properties/lidarrMode",
+                      "schema": {
+                        "enum": [
+                          "metadataOnly",
+                          "metadataPlusRescan"
+                        ]
+                      }
+                    }
+                  }
+                }
+              ]
+            },
+            {
+              "type": "Control",
+              "scope": "#/properties/useLidarrNamingSchema",
+              "rule": {
+                "effect": "SHOW",
+                "condition": {
+                  "scope": "#/properties/lidarrMode",
+                  "schema": {
+                    "enum": [
+                      "metadataOnly",
+                      "metadataPlusRescan"
+                    ]
+                  }
+                }
+              }
             }
           ]
         },
         {
           "type": "Group",
-          "label": "AudioMuse-AI",
+          "label": "AudioMuse-AI & Essentia",
           "elements": [
             {
               "type": "Label",
               "text": "Acoustic tags (BPM/key/mood) and re-sync after renames."
             },
             {
-              "type": "Control",
-              "scope": "#/properties/audiomuseUrl"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/audiomuseToken",
-              "options": {
-                "format": "password"
-              }
+              "type": "HorizontalLayout",
+              "elements": [
+                {
+                  "type": "Control",
+                  "scope": "#/properties/audiomuseUrl"
+                },
+                {
+                  "type": "Control",
+                  "scope": "#/properties/audiomuseToken",
+                  "options": {
+                    "format": "password"
+                  }
+                }
+              ]
             },
             {
               "type": "HorizontalLayout",
@@ -1944,7 +2123,12 @@
                 {
                   "type": "Control",
                   "scope": "#/properties/essentiaChords"
-                },
+                }
+              ]
+            },
+            {
+              "type": "HorizontalLayout",
+              "elements": [
                 {
                   "type": "Control",
                   "scope": "#/properties/essentiaBpm"
@@ -1952,7 +2136,12 @@
                 {
                   "type": "Control",
                   "scope": "#/properties/essentiaFingerprint"
-                },
+                }
+              ]
+            },
+            {
+              "type": "HorizontalLayout",
+              "elements": [
                 {
                   "type": "Control",
                   "scope": "#/properties/verifyInstrumental"
@@ -1974,15 +2163,20 @@
               "text": "Fetch detailed release credits (who played what, produced, engineered) and community ratings from Discogs. Enhances album.nfo files with rich metadata."
             },
             {
-              "type": "Control",
-              "scope": "#/properties/discogsToken",
-              "options": {
-                "format": "password"
-              }
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/discogsCredits"
+              "type": "HorizontalLayout",
+              "elements": [
+                {
+                  "type": "Control",
+                  "scope": "#/properties/discogsToken",
+                  "options": {
+                    "format": "password"
+                  }
+                },
+                {
+                  "type": "Control",
+                  "scope": "#/properties/discogsCredits"
+                }
+              ]
             }
           ]
         },
@@ -1995,15 +2189,20 @@
               "text": "Fetch album artwork and genre tags from TheAudioDB (genre fallback). Artist fanart/bios are fetched by the toggle below but no current feature consumes them."
             },
             {
-              "type": "Control",
-              "scope": "#/properties/theAudioDbKey",
-              "options": {
-                "format": "password"
-              }
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/theAudioDbFanart"
+              "type": "HorizontalLayout",
+              "elements": [
+                {
+                  "type": "Control",
+                  "scope": "#/properties/theAudioDbKey",
+                  "options": {
+                    "format": "password"
+                  }
+                },
+                {
+                  "type": "Control",
+                  "scope": "#/properties/theAudioDbFanart"
+                }
+              ]
             }
           ]
         },
@@ -2072,13 +2271,468 @@
               ]
             },
             {
+              "type": "Control",
+              "scope": "#/properties/appleMusicSimilarArtists"
+            }
+          ]
+        },
+        {
+          "type": "Group",
+          "label": "Listen History Hub",
+          "elements": [
+            {
+              "type": "Label",
+              "text": "Backup & cross-sync listening history across Last.fm, Libre.fm, and ListenBrainz."
+            },
+            {
+              "type": "Control",
+              "scope": "#/properties/historySyncEnabled"
+            },
+            {
               "type": "HorizontalLayout",
               "elements": [
                 {
                   "type": "Control",
-                  "scope": "#/properties/appleMusicSimilarArtists"
+                  "scope": "#/properties/historySyncSources",
+                  "rule": {
+                    "effect": "SHOW",
+                    "condition": {
+                      "scope": "#/properties/historySyncEnabled",
+                      "schema": {
+                        "const": true
+                      }
+                    }
+                  }
+                },
+                {
+                  "type": "Control",
+                  "scope": "#/properties/historySyncMinutes",
+                  "rule": {
+                    "effect": "SHOW",
+                    "condition": {
+                      "scope": "#/properties/historySyncEnabled",
+                      "schema": {
+                        "const": true
+                      }
+                    }
+                  }
                 }
               ]
+            },
+            {
+              "type": "Control",
+              "scope": "#/properties/historySyncPush",
+              "rule": {
+                "effect": "SHOW",
+                "condition": {
+                  "scope": "#/properties/historySyncEnabled",
+                  "schema": {
+                    "const": true
+                  }
+                }
+              }
+            }
+          ]
+        },
+        {
+          "type": "Group",
+          "label": "Scrobbling & Service Accounts",
+          "elements": [
+            {
+              "type": "Label",
+              "text": "Configure scrobble provider and credentials for Last.fm, Libre.fm, and ListenBrainz."
+            },
+            {
+              "type": "Control",
+              "scope": "#/properties/scrobbleProvider"
+            },
+            {
+              "type": "HorizontalLayout",
+              "elements": [
+                {
+                  "type": "Control",
+                  "scope": "#/properties/lastfmScrobble"
+                },
+                {
+                  "type": "Control",
+                  "scope": "#/properties/lastfmImportPlaycount"
+                }
+              ]
+            },
+            {
+              "type": "HorizontalLayout",
+              "elements": [
+                {
+                  "type": "Control",
+                  "scope": "#/properties/listenbrainzScrobble"
+                },
+                {
+                  "type": "Control",
+                  "scope": "#/properties/listenbrainzUser"
+                }
+              ]
+            },
+            {
+              "type": "HorizontalLayout",
+              "elements": [
+                {
+                  "type": "Control",
+                  "scope": "#/properties/lastfmUser"
+                },
+                {
+                  "type": "Control",
+                  "scope": "#/properties/lastfmPassword",
+                  "options": {
+                    "format": "password"
+                  }
+                }
+              ]
+            },
+            {
+              "type": "HorizontalLayout",
+              "elements": [
+                {
+                  "type": "Control",
+                  "scope": "#/properties/lastfmApiKey",
+                  "options": {
+                    "format": "password"
+                  }
+                },
+                {
+                  "type": "Control",
+                  "scope": "#/properties/lastfmApiSecret",
+                  "options": {
+                    "format": "password"
+                  }
+                }
+              ]
+            },
+            {
+              "type": "HorizontalLayout",
+              "elements": [
+                {
+                  "type": "Control",
+                  "scope": "#/properties/librefmUser"
+                },
+                {
+                  "type": "Control",
+                  "scope": "#/properties/librefmPassword",
+                  "options": {
+                    "format": "password"
+                  }
+                }
+              ]
+            },
+            {
+              "type": "HorizontalLayout",
+              "elements": [
+                {
+                  "type": "Control",
+                  "scope": "#/properties/librefmApiKey",
+                  "options": {
+                    "format": "password"
+                  }
+                },
+                {
+                  "type": "Control",
+                  "scope": "#/properties/librefmApiSecret",
+                  "options": {
+                    "format": "password"
+                  }
+                }
+              ]
+            },
+            {
+              "type": "Control",
+              "scope": "#/properties/librefmSessionKey",
+              "options": {
+                "format": "password"
+              }
+            }
+          ]
+        },
+        {
+          "type": "Group",
+          "label": "Favorites Sync",
+          "elements": [
+            {
+              "type": "Label",
+              "text": "Sync loved/starred tracks between Navidrome and your configured scrobble provider."
+            },
+            {
+              "type": "Control",
+              "scope": "#/properties/favoritesSyncLastfm"
+            },
+            {
+              "type": "Control",
+              "scope": "#/properties/favoritesSyncBidirectional",
+              "rule": {
+                "effect": "SHOW",
+                "condition": {
+                  "scope": "#/properties/favoritesSyncLastfm",
+                  "schema": {
+                    "const": true
+                  }
+                }
+              }
+            },
+            {
+              "type": "HorizontalLayout",
+              "elements": [
+                {
+                  "type": "Control",
+                  "scope": "#/properties/favoritesSyncMax",
+                  "rule": {
+                    "effect": "SHOW",
+                    "condition": {
+                      "scope": "#/properties/favoritesSyncLastfm",
+                      "schema": {
+                        "const": true
+                      }
+                    }
+                  }
+                },
+                {
+                  "type": "Control",
+                  "scope": "#/properties/favoritesSyncMinutes",
+                  "rule": {
+                    "effect": "SHOW",
+                    "condition": {
+                      "scope": "#/properties/favoritesSyncLastfm",
+                      "schema": {
+                        "const": true
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "Group",
+          "label": "Playback stats",
+          "elements": [
+            {
+              "type": "Control",
+              "scope": "#/properties/playbackStatsEnabled"
+            },
+            {
+              "type": "HorizontalLayout",
+              "elements": [
+                {
+                  "type": "Control",
+                  "scope": "#/properties/statsPollMinutes",
+                  "rule": {
+                    "effect": "SHOW",
+                    "condition": {
+                      "scope": "#/properties/playbackStatsEnabled",
+                      "schema": {
+                        "const": true
+                      }
+                    }
+                  }
+                },
+                {
+                  "type": "Control",
+                  "scope": "#/properties/topPicksCount",
+                  "rule": {
+                    "effect": "SHOW",
+                    "condition": {
+                      "scope": "#/properties/playbackStatsEnabled",
+                      "schema": {
+                        "const": true
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "Group",
+          "label": "Star ratings & playcount",
+          "elements": [
+            {
+              "type": "Label",
+              "text": "Derives a 0-5 star rating (half-star steps) from each listen's playback percentage. Rating + playcount live in the plugin's own storage (use persistenceBackend=mysql for durable external storage) and the rating is published to Navidrome via setRating (written to the file's tags too when writePlaycount is on). Full listens (>= full %) earn a star and +1 playcount; half listens (>= half %) earn 0.5; skips before the half mark are a -0.5 penalty; a full listen forgives one prior skip."
+            },
+            {
+              "type": "Control",
+              "scope": "#/properties/starTallyEnabled"
+            },
+            {
+              "type": "HorizontalLayout",
+              "elements": [
+                {
+                  "type": "Control",
+                  "scope": "#/properties/starHalfPlayPercent",
+                  "rule": {
+                    "effect": "SHOW",
+                    "condition": {
+                      "scope": "#/properties/starTallyEnabled",
+                      "schema": {
+                        "const": true
+                      }
+                    }
+                  }
+                },
+                {
+                  "type": "Control",
+                  "scope": "#/properties/starFullPlayPercent",
+                  "rule": {
+                    "effect": "SHOW",
+                    "condition": {
+                      "scope": "#/properties/starTallyEnabled",
+                      "schema": {
+                        "const": true
+                      }
+                    }
+                  }
+                }
+              ]
+            },
+            {
+              "type": "HorizontalLayout",
+              "elements": [
+                {
+                  "type": "Control",
+                  "scope": "#/properties/starIgnorePercent",
+                  "rule": {
+                    "effect": "SHOW",
+                    "condition": {
+                      "scope": "#/properties/starTallyEnabled",
+                      "schema": {
+                        "const": true
+                      }
+                    }
+                  }
+                },
+                {
+                  "type": "Control",
+                  "scope": "#/properties/starMinSamples",
+                  "rule": {
+                    "effect": "SHOW",
+                    "condition": {
+                      "scope": "#/properties/starTallyEnabled",
+                      "schema": {
+                        "const": true
+                      }
+                    }
+                  }
+                }
+              ]
+            },
+            {
+              "type": "HorizontalLayout",
+              "elements": [
+                {
+                  "type": "Control",
+                  "scope": "#/properties/lovedThresholdStars",
+                  "rule": {
+                    "effect": "SHOW",
+                    "condition": {
+                      "scope": "#/properties/starTallyEnabled",
+                      "schema": {
+                        "const": true
+                      }
+                    }
+                  }
+                },
+                {
+                  "type": "Control",
+                  "scope": "#/properties/lovedBaseStars",
+                  "rule": {
+                    "effect": "SHOW",
+                    "condition": {
+                      "scope": "#/properties/starTallyEnabled",
+                      "schema": {
+                        "const": true
+                      }
+                    }
+                  }
+                }
+              ]
+            },
+            {
+              "type": "HorizontalLayout",
+              "elements": [
+                {
+                  "type": "Control",
+                  "scope": "#/properties/playsPerStarStep",
+                  "rule": {
+                    "effect": "SHOW",
+                    "condition": {
+                      "scope": "#/properties/starTallyEnabled",
+                      "schema": {
+                        "const": true
+                      }
+                    }
+                  }
+                },
+                {
+                  "type": "Control",
+                  "scope": "#/properties/baseRatingCeiling",
+                  "rule": {
+                    "effect": "SHOW",
+                    "condition": {
+                      "scope": "#/properties/starTallyEnabled",
+                      "schema": {
+                        "const": true
+                      }
+                    }
+                  }
+                }
+              ]
+            },
+            {
+              "type": "HorizontalLayout",
+              "elements": [
+                {
+                  "type": "Control",
+                  "scope": "#/properties/ratingSyncWriteToLidarr",
+                  "rule": {
+                    "effect": "SHOW",
+                    "condition": {
+                      "scope": "#/properties/starTallyEnabled",
+                      "schema": {
+                        "const": true
+                      }
+                    }
+                  }
+                },
+                {
+                  "type": "Control",
+                  "scope": "#/properties/ratingSyncPullFromNavidrome",
+                  "rule": {
+                    "effect": "SHOW",
+                    "condition": {
+                      "scope": "#/properties/starTallyEnabled",
+                      "schema": {
+                        "const": true
+                      }
+                    }
+                  }
+                }
+              ]
+            },
+            {
+              "type": "Control",
+              "scope": "#/properties/useCommunityRatings",
+              "rule": {
+                "effect": "SHOW",
+                "condition": {
+                  "scope": "#/properties/starTallyEnabled",
+                  "schema": {
+                    "const": true
+                  }
+                }
+              }
+            },
+            {
+              "type": "Control",
+              "scope": "#/properties/writePlaycount"
             }
           ]
         },
@@ -2112,56 +2766,66 @@
               }
             },
             {
-              "type": "Control",
-              "scope": "#/properties/filterSuggested",
-              "rule": {
-                "effect": "SHOW",
-                "condition": {
-                  "scope": "#/properties/keywordFilterEnabled",
-                  "schema": {
-                    "const": true
+              "type": "HorizontalLayout",
+              "elements": [
+                {
+                  "type": "Control",
+                  "scope": "#/properties/filterSuggested",
+                  "rule": {
+                    "effect": "SHOW",
+                    "condition": {
+                      "scope": "#/properties/keywordFilterEnabled",
+                      "schema": {
+                        "const": true
+                      }
+                    }
+                  }
+                },
+                {
+                  "type": "Control",
+                  "scope": "#/properties/filterPlaylists",
+                  "rule": {
+                    "effect": "SHOW",
+                    "condition": {
+                      "scope": "#/properties/keywordFilterEnabled",
+                      "schema": {
+                        "const": true
+                      }
+                    }
                   }
                 }
-              }
+              ]
             },
             {
-              "type": "Control",
-              "scope": "#/properties/filterPlaylists",
-              "rule": {
-                "effect": "SHOW",
-                "condition": {
-                  "scope": "#/properties/keywordFilterEnabled",
-                  "schema": {
-                    "const": true
+              "type": "HorizontalLayout",
+              "elements": [
+                {
+                  "type": "Control",
+                  "scope": "#/properties/filterLive",
+                  "rule": {
+                    "effect": "SHOW",
+                    "condition": {
+                      "scope": "#/properties/keywordFilterEnabled",
+                      "schema": {
+                        "const": true
+                      }
+                    }
+                  }
+                },
+                {
+                  "type": "Control",
+                  "scope": "#/properties/filterAlbums",
+                  "rule": {
+                    "effect": "SHOW",
+                    "condition": {
+                      "scope": "#/properties/keywordFilterEnabled",
+                      "schema": {
+                        "const": true
+                      }
+                    }
                   }
                 }
-              }
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/filterLive",
-              "rule": {
-                "effect": "SHOW",
-                "condition": {
-                  "scope": "#/properties/keywordFilterEnabled",
-                  "schema": {
-                    "const": true
-                  }
-                }
-              }
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/filterAlbums",
-              "rule": {
-                "effect": "SHOW",
-                "condition": {
-                  "scope": "#/properties/keywordFilterEnabled",
-                  "schema": {
-                    "const": true
-                  }
-                }
-              }
+              ]
             },
             {
               "type": "Control",
@@ -2181,101 +2845,21 @@
               "scope": "#/properties/filterHolidayClassical"
             },
             {
-              "type": "Control",
-              "scope": "#/properties/skipThresholdPercent"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/skipContentMode"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/skipHeavyRatio"
-            }
-          ]
-        },
-        {
-          "type": "Group",
-          "label": "Playback stats",
-          "elements": [
-            {
-              "type": "Control",
-              "scope": "#/properties/playbackStatsEnabled"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/statsPollMinutes"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/topPicksCount"
-            }
-          ]
-        },
-        {
-          "type": "Group",
-          "label": "Star ratings & playcount",
-          "elements": [
-            {
-              "type": "Label",
-              "text": "Derives a 0-5 star rating (half-star steps) from each listen's playback percentage. Rating + playcount live in the plugin's own storage (use persistenceBackend=mysql for durable external storage) and the rating is published to Navidrome via setRating (written to the file's tags too when writePlaycount is on). Full listens (>= full %) earn a star and +1 playcount; half listens (>= half %) earn 0.5; skips before the half mark are a -0.5 penalty; a full listen forgives one prior skip."
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/starTallyEnabled"
-            },
-            {
               "type": "HorizontalLayout",
               "elements": [
                 {
                   "type": "Control",
-                  "scope": "#/properties/starHalfPlayPercent"
+                  "scope": "#/properties/skipThresholdPercent"
                 },
                 {
                   "type": "Control",
-                  "scope": "#/properties/starFullPlayPercent"
+                  "scope": "#/properties/skipContentMode"
                 }
               ]
             },
             {
               "type": "Control",
-              "scope": "#/properties/starMinSamples"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/starIgnorePercent"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/lovedThresholdStars"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/lovedBaseStars"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/playsPerStarStep"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/baseRatingCeiling"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/writePlaycount"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/ratingSyncWriteToLidarr"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/ratingSyncPullFromNavidrome"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/useCommunityRatings"
+              "scope": "#/properties/skipHeavyRatio"
             }
           ]
         },
@@ -2297,16 +2881,21 @@
                 {
                   "type": "Control",
                   "scope": "#/properties/scanAfterAlbum"
-                },
-                {
-                  "type": "Control",
-                  "scope": "#/properties/scanAfterTagWrite"
                 }
               ]
             },
             {
-              "type": "Control",
-              "scope": "#/properties/scanDebounceSeconds"
+              "type": "HorizontalLayout",
+              "elements": [
+                {
+                  "type": "Control",
+                  "scope": "#/properties/scanAfterTagWrite"
+                },
+                {
+                  "type": "Control",
+                  "scope": "#/properties/scanDebounceSeconds"
+                }
+              ]
             }
           ]
         },
@@ -2315,15 +2904,24 @@
           "label": "Safety & recovery",
           "elements": [
             {
+              "type": "Control",
+              "scope": "#/properties/backupBeforeWrite"
+            },
+            {
               "type": "HorizontalLayout",
               "elements": [
                 {
                   "type": "Control",
-                  "scope": "#/properties/backupBeforeWrite"
-                },
-                {
-                  "type": "Control",
-                  "scope": "#/properties/backupRetentionDays"
+                  "scope": "#/properties/backupRetentionDays",
+                  "rule": {
+                    "effect": "SHOW",
+                    "condition": {
+                      "scope": "#/properties/backupBeforeWrite",
+                      "schema": {
+                        "const": true
+                      }
+                    }
+                  }
                 },
                 {
                   "type": "Control",
@@ -2350,12 +2948,35 @@
               "scope": "#/properties/backupEnabled"
             },
             {
-              "type": "Control",
-              "scope": "#/properties/backupPath"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/backupEveryDays"
+              "type": "HorizontalLayout",
+              "elements": [
+                {
+                  "type": "Control",
+                  "scope": "#/properties/backupPath",
+                  "rule": {
+                    "effect": "SHOW",
+                    "condition": {
+                      "scope": "#/properties/backupEnabled",
+                      "schema": {
+                        "const": true
+                      }
+                    }
+                  }
+                },
+                {
+                  "type": "Control",
+                  "scope": "#/properties/backupEveryDays",
+                  "rule": {
+                    "effect": "SHOW",
+                    "condition": {
+                      "scope": "#/properties/backupEnabled",
+                      "schema": {
+                        "const": true
+                      }
+                    }
+                  }
+                }
+              ]
             },
             {
               "type": "Control",
@@ -2380,37 +3001,20 @@
               "text": "Activity is tracked automatically: latest status/report live in the plugin KVStore and the Navidrome server log. Optionally push each run's report/status to a hosted log."
             },
             {
-              "type": "Control",
-              "scope": "#/properties/logWebhookUrl"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/logWebhookToken",
-              "options": {
-                "format": "password"
-              }
-            }
-          ]
-        },
-        {
-          "type": "Group",
-          "label": "Libraries",
-          "elements": [
-            {
-              "type": "Label",
-              "text": "Available libraries are listed in the warnings panel (set mode=dryRun, save, then check). Copy the path or name exactly as shown."
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/libraries"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/moveDestinationLibrary"
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/enableLibraryRename"
+              "type": "HorizontalLayout",
+              "elements": [
+                {
+                  "type": "Control",
+                  "scope": "#/properties/logWebhookUrl"
+                },
+                {
+                  "type": "Control",
+                  "scope": "#/properties/logWebhookToken",
+                  "options": {
+                    "format": "password"
+                  }
+                }
+              ]
             }
           ]
         },
@@ -2440,30 +3044,35 @@
               }
             },
             {
-              "type": "Control",
-              "scope": "#/properties/mysqlHost",
-              "rule": {
-                "effect": "SHOW",
-                "condition": {
-                  "scope": "#/properties/persistenceBackend",
-                  "schema": {
-                    "const": "mysql"
+              "type": "HorizontalLayout",
+              "elements": [
+                {
+                  "type": "Control",
+                  "scope": "#/properties/mysqlHost",
+                  "rule": {
+                    "effect": "SHOW",
+                    "condition": {
+                      "scope": "#/properties/persistenceBackend",
+                      "schema": {
+                        "const": "mysql"
+                      }
+                    }
+                  }
+                },
+                {
+                  "type": "Control",
+                  "scope": "#/properties/mysqlPort",
+                  "rule": {
+                    "effect": "SHOW",
+                    "condition": {
+                      "scope": "#/properties/persistenceBackend",
+                      "schema": {
+                        "const": "mysql"
+                      }
+                    }
                   }
                 }
-              }
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/mysqlPort",
-              "rule": {
-                "effect": "SHOW",
-                "condition": {
-                  "scope": "#/properties/persistenceBackend",
-                  "schema": {
-                    "const": "mysql"
-                  }
-                }
-              }
+              ]
             },
             {
               "type": "Control",
@@ -2479,33 +3088,38 @@
               }
             },
             {
-              "type": "Control",
-              "scope": "#/properties/mysqlUser",
-              "rule": {
-                "effect": "SHOW",
-                "condition": {
-                  "scope": "#/properties/persistenceBackend",
-                  "schema": {
-                    "const": "mysql"
+              "type": "HorizontalLayout",
+              "elements": [
+                {
+                  "type": "Control",
+                  "scope": "#/properties/mysqlUser",
+                  "rule": {
+                    "effect": "SHOW",
+                    "condition": {
+                      "scope": "#/properties/persistenceBackend",
+                      "schema": {
+                        "const": "mysql"
+                      }
+                    }
+                  }
+                },
+                {
+                  "type": "Control",
+                  "scope": "#/properties/mysqlPassword",
+                  "options": {
+                    "format": "password"
+                  },
+                  "rule": {
+                    "effect": "SHOW",
+                    "condition": {
+                      "scope": "#/properties/persistenceBackend",
+                      "schema": {
+                        "const": "mysql"
+                      }
+                    }
                   }
                 }
-              }
-            },
-            {
-              "type": "Control",
-              "scope": "#/properties/mysqlPassword",
-              "options": {
-                "format": "password"
-              },
-              "rule": {
-                "effect": "SHOW",
-                "condition": {
-                  "scope": "#/properties/persistenceBackend",
-                  "schema": {
-                    "const": "mysql"
-                  }
-                }
-              }
+              ]
             }
           ]
         }
