@@ -83,7 +83,7 @@ pub fn verify_step(
                         "verify_step: job {} still processing ({}/{} done)",
                         existing_id, done, total
                     ));
-                    crate::wasm::enqueue_verify_task(library_id)?;
+                    crate::wasm::schedule_verify_poll(library_id)?;
                     post_scan_status(cfg, library_id, done, &format!(
                         "verifying... {}/{} files", done, total
                     ));
@@ -114,7 +114,7 @@ pub fn verify_step(
                         crate::wasm::log_warn("verify_step: failed to read job results, retrying");
                         crate::net::circuit_mark_failed("acoustid");
                         let _ = crate::store::kv().delete(&job_id_key);
-                        crate::wasm::enqueue_verify_task(library_id)?;
+                        crate::wasm::schedule_verify_poll(library_id)?;
                         return Ok((ScanOutcome::More, 0, "retry"));
                     }
                 }
@@ -126,7 +126,7 @@ pub fn verify_step(
                 let _ = crate::store::kv().delete(&job_id_key);
                 // Re-enqueue without loading the 40K unverified list.
                 // Next call will find no job and take the send-batches path.
-                crate::wasm::enqueue_verify_task(library_id)?;
+                crate::wasm::schedule_verify_poll(library_id)?;
                 return Ok((ScanOutcome::More, 0, "retry"));
             }
         }
@@ -301,14 +301,14 @@ pub fn verify_step(
         let _ = crate::store::kv().set(&verify_cursor_key, new_cursor.to_string().into_bytes());
         // Store job ID for polling on next task
         let _ = crate::store::kv().set(&job_id_key, job_id.into_bytes());
-        crate::wasm::enqueue_verify_task(library_id)?;
+        crate::wasm::schedule_verify_poll(library_id)?;
         post_scan_status(cfg, library_id, 0, &format!(
             "verifying... {}/{} files", new_cursor, unverified.len()
         ));
         Ok((ScanOutcome::More, files_to_send.len(), "sent"))
     } else {
         // Some batches failed — retry
-        crate::wasm::enqueue_verify_task(library_id)?;
+        crate::wasm::schedule_verify_poll(library_id)?;
         Ok((ScanOutcome::More, 0, "retry"))
     }
 }

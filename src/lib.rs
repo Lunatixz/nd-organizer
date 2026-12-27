@@ -146,6 +146,17 @@ pub(crate) mod wasm {
         enqueue("verify", library_id, "", "")
     }
 
+    /// Schedule the next verify-poll task 15s later so waiting on the AcoustID
+    /// sidecar doesn't busy-loop MySQL/webhook/tasklog every second.
+    pub(crate) fn schedule_verify_poll(library_id: i32) -> Result<(), String> {
+        let payload = format!("verify-poll:{library_id}");
+        if host::scheduler::schedule_one_time(15, &payload, "").is_ok() {
+            Ok(())
+        } else {
+            enqueue_verify_task(library_id)
+        }
+    }
+
     pub(crate) fn enqueue_group_task(library_id: i32) -> Result<(), String> {
         enqueue("group", library_id, "", "")
     }
@@ -556,6 +567,14 @@ pub(crate) mod wasm {
                         crate::state::now_ts().to_string().into_bytes(),
                     );
                     let _ = host::scheduler::schedule_one_time(15, "essentia-poll", "");
+                }
+                return Ok(());
+            }
+            if let Some(id_str) = req.payload.strip_prefix("verify-poll:") {
+                if let Ok(lib_id) = id_str.parse::<i32>() {
+                    if let Err(e) = enqueue_verify_task(lib_id) {
+                        log_warn(&format!("verify-poll enqueue library {lib_id}: {e}"));
+                    }
                 }
                 return Ok(());
             }

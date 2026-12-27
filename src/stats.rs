@@ -710,26 +710,27 @@ pub mod host_stats {
                 // loved/unstar step below still runs.
                 if stars > 0.0 {
                     let int_rating = stars.round() as u8;
-                    if let Ok(Some(prev)) = crate::store::kv().get(&pub_key) {
-                        if String::from_utf8_lossy(&prev) == int_rating.to_string() {
-                            continue;
+                    let already_pub = matches!(
+                        crate::store::kv().get(&pub_key),
+                        Ok(Some(prev)) if String::from_utf8_lossy(&prev) == int_rating.to_string()
+                    );
+                    if !already_pub {
+                        let uri = format!("setRating?id={}&rating={}&u={user}", t.id, int_rating);
+                        match host::subsonicapi::call(&uri) {
+                            Ok(_) => {
+                                crate::wasm::log_debug(&format!(
+                                    "star: {} -> {}/5 (full={}, half={}, skips={})",
+                                    t.path, int_rating, t.full, t.half, t.skips
+                                ));
+                                let _ = crate::store::kv()
+                                    .set(&pub_key, int_rating.to_string().into_bytes());
+                                published += 1;
+                            }
+                            Err(e) => crate::wasm::log_warn(&format!(
+                                "setRating {} ({}): {e}",
+                                t.path, t.id
+                            )),
                         }
-                    }
-                    let uri = format!("setRating?id={}&rating={}&u={user}", t.id, int_rating);
-                    match host::subsonicapi::call(&uri) {
-                        Ok(_) => {
-                            crate::wasm::log_debug(&format!(
-                                "star: {} -> {}/5 (full={}, half={}, skips={})",
-                                t.path, int_rating, t.full, t.half, t.skips
-                            ));
-                            let _ =
-                                crate::store::kv().set(&pub_key, int_rating.to_string().into_bytes());
-                            published += 1;
-                        }
-                        Err(e) => crate::wasm::log_warn(&format!(
-                            "setRating {} ({}): {e}",
-                            t.path, t.id
-                        )),
                     }
                 }
                 // Loved = rating >= threshold (default 3): star (favorite) tracks
