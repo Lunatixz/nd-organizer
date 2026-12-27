@@ -1,4 +1,5 @@
 import base64
+import calendar
 import hashlib
 import io
 import json
@@ -182,7 +183,7 @@ def _as_recent_rows(data):
             txt = date.get("#text")
             if txt:
                 try:
-                    uts = str(int(time.mktime(time.strptime(str(txt), "%d %b %Y %H:%M %Z"))))
+                    uts = str(int(calendar.timegm(time.strptime(str(txt), "%d %b %Y %H:%M %Z"))))
                 except Exception:
                     uts = None
         if not uts:
@@ -448,15 +449,25 @@ def _history_push_as(target, cfg):
     gap = 15.0 if librefm else 0.5
     if librefm:
         time.sleep(15)
+    all_rows = _history_missing(target, cap)
+    if not all_rows:
+        return 0
+    seen = set()
+    deduped = []
+    for r in all_rows:
+        rk = (r.get("listened_at"), r.get("artist"), r.get("track"))
+        if rk in seen:
+            continue
+        seen.add(rk)
+        deduped.append(r)
     pushed = 0
-    for _ in range(max(1, cap // batch)):
-        rows = _history_missing(target, batch)
-        if not rows:
-            break
+    for i in range(0, len(deduped), batch):
+        rows = deduped[i:i + batch]
         _as_call(target, "track.scrobble", _as_scrobble_params(rows), sk=sk)
         _history_mark_pushed(target, rows)
         pushed += len(rows)
-        time.sleep(gap)
+        if i + batch < len(deduped):
+            time.sleep(gap)
     return pushed
 
 

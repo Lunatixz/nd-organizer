@@ -390,7 +390,7 @@ def replaygain(path):
     t0 = time.time()
     try:
         out = subprocess.run(
-            ["ffmpeg", "-nostats", "-i", path, "-filter:a", "ebur128=peak=true", "-f", "null", "-"],
+            ["ffmpeg", "-nostats", "-vn", "-sn", "-dn", "-i", path, "-filter:a", "ebur128=peak=sample", "-f", "null", "-"],
             capture_output=True,
             text=True,
             timeout=900,

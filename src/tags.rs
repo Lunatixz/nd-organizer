@@ -42,6 +42,9 @@ pub fn save_tagged_atomic<T: lofty::prelude::AudioFile>(
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "file".into());
     let tmp = parent.join(format!(".{name}.ndtmp"));
+    // lofty's save_to_path opens the target read-write and patches it in place,
+    // so the temp sibling must start as a copy of the original audio file.
+    std::fs::copy(path, &tmp).map_err(|e| e.to_string())?;
     tagged
         .save_to_path(&tmp, lofty::config::WriteOptions::default())
         .map_err(|e| {
@@ -991,5 +994,43 @@ mod verify_gate_tests {
         assert_eq!(get_str_any(&t, &[ItemKey::Unknown("FMPS_PLAYCOUNT".into())]), "20");
         assert_eq!(get_str_any(&t, &[ItemKey::Unknown("RATING".into())]), "2");
         assert_eq!(get_str_any(&t, &[ItemKey::Unknown("LOVED".into())]), "0");
+    }
+
+    #[test]
+    fn save_tagged_atomic_copies_and_updates_mp3() {
+        use lofty::prelude::*;
+        let dir = std::env::temp_dir().join(format!(
+            "nd-org-save-atomic-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("sample.mp3");
+        // Minimal valid MPEG1 Layer3 128kbps 44.1kHz stereo frame (417 bytes) * 2
+        let mut mp3 = Vec::new();
+        for _ in 0..2 {
+            let mut frame = vec![0u8; 417];
+            frame[0] = 0xFF;
+            frame[1] = 0xFB;
+            frame[2] = 0x90;
+            frame[3] = 0x00;
+            mp3.extend_from_slice(&frame);
+        }
+        std::fs::write(&path, &mp3).unwrap();
+
+        let mut tagged = lofty::read_from_path(&path).unwrap();
+        let mut tag = Tag::new(TagType::Id3v2);
+        tag.set_title("Atomic Title".to_string());
+        tagged.insert_tag(tag);
+
+        super::save_tagged_atomic(&tagged, &path).expect("save_tagged_atomic should succeed");
+        let tmp = dir.join(".sample.mp3.ndtmp");
+        assert!(!tmp.exists(), "temp sibling should be removed after rename");
+
+        let reloaded = lofty::read_from_path(&path).unwrap();
+        assert_eq!(
+            reloaded.primary_tag().and_then(|t| t.title()).as_deref(),
+            Some("Atomic Title")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

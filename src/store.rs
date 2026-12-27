@@ -343,10 +343,21 @@ impl Kv {
             Kv::Mysql { .. } => {
                 // ponytail: no host fallback (see get) — fail during cooldown,
                 // the task retries; a stale host read corrupts group state.
+                // Map original keys -> safe_mysql_key so >200B keys match set/get.
                 // Chunk large key lists (e.g. 36k stats keys) so no single
                 // HTTP call exceeds request/timeout limits.
+                let mut safe_to_orig: HashMap<String, Vec<String>> = HashMap::new();
+                let mut safe_keys = Vec::with_capacity(keys.len());
+                for k in keys {
+                    let sk = safe_mysql_key(&k);
+                    let entry = safe_to_orig.entry(sk.clone()).or_default();
+                    if entry.is_empty() {
+                        safe_keys.push(sk);
+                    }
+                    entry.push(k);
+                }
                 let mut out = HashMap::new();
-                for chunk in keys.chunks(2000) {
+                for chunk in safe_keys.chunks(2000) {
                     let r = match self.mysql_op("get_many", json!({ "keys": chunk })) {
                         Ok(r) => r,
                         Err(e) => {
@@ -357,10 +368,16 @@ impl Kv {
                         }
                     };
                     if let Some(map) = r.get("values").and_then(|m| m.as_object()) {
-                        for (k, v) in map {
+                        for (sk, v) in map {
                             if let Some(b64) = v.as_str() {
                                 if let Ok(bytes) = BASE64.decode(b64) {
-                                    out.insert(k.clone(), bytes);
+                                    if let Some(origs) = safe_to_orig.get(sk) {
+                                        for orig in origs {
+                                            out.insert(orig.clone(), bytes.clone());
+                                        }
+                                    } else {
+                                        out.insert(sk.clone(), bytes);
+                                    }
                                 }
                             }
                         }

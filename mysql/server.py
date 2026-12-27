@@ -78,6 +78,7 @@ ERRORS = 0
 LAST_OP = ""
 LAST_OP_TS = 0
 _LAST_DB = None  # db params from the most recent successful op (never persisted)
+_STATUS_DB_CACHE = [0.0, None]  # (ts, db_info_dict) cached 60s for /status
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS kvstore (
@@ -507,27 +508,30 @@ class Handler(BaseHTTPRequestHandler):
                 "db": None,
             }
             if _LAST_DB:
-                try:
-                    conn = connect(_LAST_DB)
-                    with conn.cursor() as cur:
-                        cur.execute(
-                            "SELECT COUNT(*), COALESCE(MAX(updated_at), MAX(created_at)) FROM kvstore"
-                        )
-                        rows, last_upd = cur.fetchone()
-                        cur.execute(
-                            "SELECT COALESCE(SUM(data_length + index_length), 0) "
-                            "FROM information_schema.tables "
-                            "WHERE table_schema = DATABASE() AND table_name = 'kvstore'"
-                        )
-                        size = cur.fetchone()[0]
-                    conn.close()
-                    info["db"] = {
-                        "rows": int(rows or 0),
-                        "bytes": int(size or 0),
-                        "lastUpdate": last_upd.strftime("%Y-%m-%d %H:%M:%S") if last_upd else None,
-                    }
-                except Exception as e:
-                    info["dbError"] = str(e)
+                now_ts = time.time()
+                if _STATUS_DB_CACHE[1] is not None and now_ts - _STATUS_DB_CACHE[0] < 60:
+                    info["db"] = _STATUS_DB_CACHE[1]
+                else:
+                    try:
+                        conn = connect(_LAST_DB)
+                        with conn.cursor() as cur:
+                            cur.execute(
+                                "SELECT COALESCE(TABLE_ROWS, 0), COALESCE(data_length + index_length, 0), UPDATE_TIME "
+                                "FROM information_schema.tables "
+                                "WHERE table_schema = DATABASE() AND table_name = 'kvstore'"
+                            )
+                            row = cur.fetchone()
+                        conn.close()
+                        rows, size, last_upd = (row[0], row[1], row[2]) if row else (0, 0, None)
+                        db_info = {
+                            "rows": int(rows or 0),
+                            "bytes": int(size or 0),
+                            "lastUpdate": last_upd.strftime("%Y-%m-%d %H:%M:%S") if last_upd else None,
+                        }
+                        _STATUS_DB_CACHE[0], _STATUS_DB_CACHE[1] = now_ts, db_info
+                        info["db"] = db_info
+                    except Exception as e:
+                        info["dbError"] = str(e)
             body = json.dumps(info).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")

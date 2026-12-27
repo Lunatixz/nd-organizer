@@ -205,6 +205,16 @@ def _sidecar_card(name, status, logs):
                 len(status.get("keywords") or []),
                 "on" if status.get("keywordFilter") else "off",
                 esc(status.get("skipMode", "none")))
+        elif "analyses" in status:  # essentia
+            st = status.get("stats") or {}
+            stats = ("<div class='sc-stats'><span>analyses <b>%s</b></span>"
+                     "<span>fingerprints <b>%s</b></span><span>errors <b>%s</b></span>"
+                     "<span>cache <b>%s</b></span><span>uptime <b>%s</b></span></div>") % (
+                status.get("analyses", st.get("analyses", 0)),
+                status.get("fingerprints", st.get("fingerprints", 0)),
+                status.get("errors", st.get("errors", 0)),
+                status.get("cache", status.get("cacheSize", 0)),
+                _uptime(status.get("uptime")))
         elif "ops" in status:  # mysql
             db = status.get("db")
             if db:
@@ -280,16 +290,17 @@ def sidecar_logs_html():
     """Fetch each sidecar's /health + /logs (cached 30s) and render rich cards
     so this dashboard is the single UI for the whole project. Unreachable
     sidecars show as OFFLINE. MySQL card is hidden when persistenceBackend != mysql."""
-    # Check if MySQL is actually in use by looking at the latest status
-    mysql_in_use = False
-    for _, _, body in reversed(entries):
-        try:
-            j = json.loads(body)
-            if isinstance(j, dict) and j.get("persistenceBackend") == "mysql":
-                mysql_in_use = True
-                break
-        except Exception:
-            continue
+    # Check if MySQL is actually in use from plugin config first, then latest status
+    mysql_in_use = str((plugin_config() or {}).get("persistenceBackend", "")).lower() == "mysql"
+    if not mysql_in_use:
+        for _, _, body in reversed(entries):
+            try:
+                j = json.loads(body)
+                if isinstance(j, dict) and j.get("persistenceBackend") == "mysql":
+                    mysql_in_use = True
+                    break
+            except Exception:
+                continue
     out = []
     for name, port in sorted(SIDECAR_LOG_PORTS.items()):
         # Hide MySQL card entirely when not configured
@@ -306,7 +317,10 @@ def sidecar_logs_html():
                       "uptime": int(time.time() - STARTED), "events": len(entries)}
             card = _sidecar_card(name, status, _fetch_logs(name, port))
         else:
-            card = _sidecar_card(name, _fetch_json(name, port, "/health", _sidecar_status), _fetch_logs(name, port))
+            st = _fetch_json(name, port, "/status", _sidecar_status)
+            if st is None:
+                st = _fetch_json(name, port, "/health", _sidecar_status)
+            card = _sidecar_card(name, st, _fetch_logs(name, port))
         if card:
             out.append(card)
     out.append(audiomuse_card())
@@ -616,13 +630,20 @@ def _mysql_cfg(cfg):
     return url, db
 
 
+_KV_READ_OPS = frozenset({"get", "has", "list", "get_many", "history_counts", "history_state_get"})
+_KV_CACHE_MAX = 512
+
+
 def kv_op(op, **kw):
-    """One read against the mysql KV sidecar; returns the response dict or
-    None (plugin not on mysql / sidecar down / no config). 15s cache."""
-    ck = op + "|" + json.dumps(kw, sort_keys=True, default=str)
-    c = _KV_CACHE.get(ck)
-    if c and time.time() - c[0] < 15:
-        return c[1]
+    """One call against the mysql KV sidecar; returns the response dict or
+    None (plugin not on mysql / sidecar down / no config). Read-only ops are
+    cached 15s (bounded at _KV_CACHE_MAX entries); mutations never cache."""
+    cacheable = op in _KV_READ_OPS
+    ck = op + "|" + json.dumps(kw, sort_keys=True, default=str) if cacheable else None
+    if cacheable:
+        c = _KV_CACHE.get(ck)
+        if c and time.time() - c[0] < 15:
+            return c[1]
     out = None
     cfg = plugin_config()
     url_base, db = _mysql_cfg(cfg)
@@ -651,7 +672,14 @@ def kv_op(op, **kw):
         except Exception as e:
             log.info("kv %s unavailable: %s", op, e)
             out = None
-    _KV_CACHE[ck] = (time.time(), out)
+    if op == "history_state_set" and kw.get("source"):
+        inv_key = "history_state_get|" + json.dumps({"source": kw["source"]}, sort_keys=True, default=str)
+        _KV_CACHE.pop(inv_key, None)
+    if cacheable:
+        if len(_KV_CACHE) >= _KV_CACHE_MAX:
+            oldest = min(_KV_CACHE, key=lambda k: _KV_CACHE[k][0])
+            _KV_CACHE.pop(oldest, None)
+        _KV_CACHE[ck] = (time.time(), out)
     return out
 
 

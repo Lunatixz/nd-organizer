@@ -40,6 +40,7 @@ import logging
 import os
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -323,11 +324,70 @@ def forward(method, path, query, headers, body):
 def _safe_headers(h):
     """Forward only hop-by-hop-safe headers (never Host/Connection/Length)."""
     out = {}
-    for name in ("Content-Type", "Accept", "User-Agent", "X-Forwarded-For"):
+    for name in (
+        "Content-Type", "Accept", "User-Agent", "X-Forwarded-For",
+        "Range", "If-None-Match", "If-Modified-Since",
+        "Authorization", "X-ND-Authorization",
+    ):
         val = h.get(name)
         if val:
             out[name] = val
     return out
+
+
+FILTER_CACHE_PATH = os.environ.get("FILTER_CACHE_PATH", "/tmp/nd-proxy-filters.json")
+
+
+def _apply_filter_payload(body):
+    global EXCLUDED, WEIGHTS, KEYWORDS, KEYWORD_FILTER_ENABLED, SKIP_MODE, LAST_PUBLISH_TS, HC_FILTER_ENABLED, HC_TITLES
+    ids = body.get("excluded") or []
+    EXCLUDED = {str(i) for i in ids if isinstance(i, (str, int))}
+    weights = {}
+    for w in body.get("weights") or []:
+        if isinstance(w, (list, tuple)) and len(w) >= 2 and isinstance(w[0], (str, int)):
+            try:
+                weights[str(w[0])] = float(w[1])
+            except (TypeError, ValueError):
+                continue
+    WEIGHTS = weights
+    # Navidrome's fillerKeywords setting is the source of truth when
+    # provided; the FILTER_KEYWORDS env value only seeds the default.
+    kw = body.get("keywords")
+    if isinstance(kw, list):
+        KEYWORDS = [str(k).strip().lower() for k in kw if str(k).strip()]
+    if "keywordFilter" in body:
+        KEYWORD_FILTER_ENABLED = bool(body["keywordFilter"])
+    if "filterHolidayClassical" in body:
+        HC_FILTER_ENABLED = bool(body["filterHolidayClassical"])
+    titles = set()
+    for key in ("holidayTitles", "classicalTitles"):
+        arr = body.get(key)
+        if isinstance(arr, list):
+            titles.update(str(t).strip().lower() for t in arr if str(t).strip())
+    HC_TITLES = titles
+    cov = body.get("coverage")
+    if isinstance(cov, dict):
+        for k, v in cov.items():
+            if k in COVERAGE:
+                COVERAGE[k] = bool(v)
+    mode = body.get("skipMode")
+    if isinstance(mode, str) and mode in ("none", "exclude", "third", "lessThanHalf", "half"):
+        SKIP_MODE = mode
+    LAST_PUBLISH_TS = time.time()
+
+
+def _load_cached_filters():
+    try:
+        with open(FILTER_CACHE_PATH, "r", encoding="utf-8") as f:
+            body = json.load(f)
+        if isinstance(body, dict):
+            _apply_filter_payload(body)
+            log.info("reloaded cached filters from %s (%d keywords, %d weights)",
+                     FILTER_CACHE_PATH, len(KEYWORDS), len(WEIGHTS))
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        log.warning("could not reload cached filters: %s", e)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -437,52 +497,75 @@ class Handler(BaseHTTPRequestHandler):
                 body = self.rfile.read(length) if length > 0 else b""
             except Exception:
                 body = b""
+        url = NAVIDROME_URL + path + ("?" + query if query else "")
+        req = urllib.request.Request(url, data=body or None, headers=_safe_headers(self.headers), method=method)
         try:
-            raw, ctype, status = forward(method, path, query, _safe_headers(self.headers), body)
+            resp = urllib.request.urlopen(req, timeout=30)
+        except urllib.error.HTTPError as e:
+            err_body = e.read()
+            self.send_response(e.code)
+            self.send_header("Content-Type", e.headers.get("Content-Type", "application/octet-stream"))
+            self.send_header("Content-Length", str(len(err_body)))
+            self.end_headers()
+            self._wfile_write(err_body)
+            return
         except Exception as e:
             ERRORS += 1
             log.warning("forward %s %s failed: %s", method, path, e)
             self.send_response(502)
-            body = json.dumps({"subsonic-response": {"status": "failed", "error": {"code": 0, "message": str(e)}}}).encode()
+            out_err = json.dumps({"subsonic-response": {"status": "failed", "error": {"code": 0, "message": str(e)}}}).encode()
             self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Length", str(len(out_err)))
             self.end_headers()
-            self._wfile_write(body)
+            self._wfile_write(out_err)
             return
 
-        if "json" in ctype:
-            # The client asked for JSON (e.g. f=json) - parse, filter, reorder.
-            try:
-                obj = json.loads(raw.decode("utf-8", "replace"))
-                before = _count_songs(obj)
-                group = coverage_group(path)
-                kw_on = KEYWORD_FILTER_ENABLED and COVERAGE.get(group, True)
-                hc_on = HC_FILTER_ENABLED and COVERAGE.get(group, True)
-                obj = filter_json(obj, None, kw_on, hc_on)
-                after = _count_songs(obj)
-                if before != after:
-                    log.info("filtered %s %s: removed %d of %d songs", method, path, before - after, before)
-                body = json.dumps(obj).encode()
+        with resp:
+            ctype = resp.headers.get("Content-Type", "")
+            status = resp.status
+            if "json" in ctype:
+                raw = resp.read()
+                # The client asked for JSON (e.g. f=json) - parse, filter, reorder.
+                try:
+                    obj = json.loads(raw.decode("utf-8", "replace"))
+                    before = _count_songs(obj)
+                    group = coverage_group(path)
+                    kw_on = KEYWORD_FILTER_ENABLED and COVERAGE.get(group, True)
+                    hc_on = HC_FILTER_ENABLED and COVERAGE.get(group, True)
+                    obj = filter_json(obj, None, kw_on, hc_on)
+                    after = _count_songs(obj)
+                    if before != after:
+                        log.info("filtered %s %s: removed %d of %d songs", method, path, before - after, before)
+                    out_body = json.dumps(obj).encode()
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(out_body)))
+                    self.end_headers()
+                    self._wfile_write(out_body)
+                except Exception as e:
+                    ERRORS += 1
+                    log.warning("filter failed for %s: %s (passing through)", path, e)
+                    self.send_response(status)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self._wfile_write(raw)
+            else:
+                # Stream binary (audio / cover art / range requests) directly.
                 self.send_response(status)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
+                for hname in (
+                    "Content-Type", "Content-Length", "Content-Range",
+                    "Accept-Ranges", "ETag", "Cache-Control", "Content-Disposition",
+                ):
+                    hval = resp.headers.get(hname)
+                    if hval:
+                        self.send_header(hname, hval)
                 self.end_headers()
-                self._wfile_write(body)
-            except Exception as e:
-                ERRORS += 1
-                log.warning("filter failed for %s: %s (passing through)", path, e)
-                self.send_response(status)
-                self.send_header("Content-Type", ctype)
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self._wfile_write(raw)
-        else:
-            # Binary (stream / cover art / ...) - pass through untouched.
-            self.send_response(status)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self._wfile_write(raw)
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    self._wfile_write(chunk)
 
     def do_GET(self):
         self._handle("GET")
@@ -500,53 +583,16 @@ class Handler(BaseHTTPRequestHandler):
         self._handle("DELETE")
 
     def _publish_filters(self):
-        global EXCLUDED, WEIGHTS, KEYWORDS, KEYWORD_FILTER_ENABLED, SKIP_MODE, LAST_PUBLISH_TS, HC_FILTER_ENABLED, HC_TITLES
-        LAST_PUBLISH_TS = time.time()
         try:
             length = int(self.headers.get("Content-Length", 0))
             raw = self.rfile.read(length) if length else b"{}"
             body = json.loads(raw.decode("utf-8", "replace"))
-            ids = body.get("excluded") or []
-            EXCLUDED = {str(i) for i in ids if isinstance(i, (str, int))}
-            weights = {}
-            for w in body.get("weights") or []:
-                if isinstance(w, (list, tuple)) and len(w) >= 2 and isinstance(w[0], (str, int)):
-                    try:
-                        weights[str(w[0])] = float(w[1])
-                    except (TypeError, ValueError):
-                        continue
-            WEIGHTS = weights
-            # Navidrome's fillerKeywords setting is the source of truth when
-            # provided; the FILTER_KEYWORDS env value only seeds the default.
-            kw = body.get("keywords")
-            if isinstance(kw, list):
-                pushed = [str(k).strip().lower() for k in kw if str(k).strip()]
-                if pushed:
-                    KEYWORDS = pushed
-            if "keywordFilter" in body:
-                KEYWORD_FILTER_ENABLED = bool(body["keywordFilter"])
-            # Holiday & classical: the plugin pushes its classified title
-            # registries only while the checkbox is on (empty otherwise —
-            # which clears the set here, turning the filter off either way).
-            if "filterHolidayClassical" in body:
-                HC_FILTER_ENABLED = bool(body["filterHolidayClassical"])
-            titles = set()
-            for key in ("holidayTitles", "classicalTitles"):
-                arr = body.get(key)
-                if isinstance(arr, list):
-                    titles.update(str(t).strip().lower() for t in arr if str(t).strip())
-            HC_TITLES = titles
-            # Partial update: only the groups the payload names; the rest keep
-            # their current (startup-default) value. Older plugins that don't
-            # push coverage leave everything as-is.
-            cov = body.get("coverage")
-            if isinstance(cov, dict):
-                for k, v in cov.items():
-                    if k in COVERAGE:
-                        COVERAGE[k] = bool(v)
-            mode = body.get("skipMode")
-            if isinstance(mode, str) and mode in ("none", "exclude", "third", "lessThanHalf", "half"):
-                SKIP_MODE = mode
+            _apply_filter_payload(body)
+            try:
+                with open(FILTER_CACHE_PATH, "w", encoding="utf-8") as f:
+                    json.dump(body, f)
+            except Exception as e:
+                log.warning("could not persist filters to %s: %s", FILTER_CACHE_PATH, e)
             log.info(
                 "filter set updated: %d skip-heavy IDs, %d weights, %d keywords, %d holiday/classical titles (hc=%s), keywordFilter=%s, coverage=%s, skipMode=%s",
                 len(EXCLUDED),
@@ -624,6 +670,7 @@ def start_heartbeat():
 
 
 if __name__ == "__main__":
+    _load_cached_filters()
     start_heartbeat()
     log.info("=" * 60)
     log.info("nd-organizer Subsonic filtering proxy starting")

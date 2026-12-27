@@ -449,7 +449,18 @@ def _analyze_essentia(audio, path, genres, moods, structure, chroma, bpm):
     # Pre-compute embeddings once for all classifiers.
     # EffNetDiscogs: genre, danceability, gender, approachability, engagement, timbre
     # MusiCNN: mood, voice, arousal/valence
-    audio_16k = es.Resample(inputSampleRate=44100, outputSampleRate=16000)(audio)
+    run_extras = bool(genres or structure or chroma or bpm)
+    need_16k = (
+        (genres and GENRE_MODEL is not None)
+        or (moods and MOOD_MODEL is not None)
+        or (run_extras and any(
+            m is not None for m in (
+                VOICE_MODEL, DANCE_MODEL, GENDER_MODEL, DEAM_MODEL,
+                APPROACH_MODEL, ENGAGE_MODEL, TIMBRE_MODEL,
+            )
+        ))
+    )
+    audio_16k = es.Resample(inputSampleRate=44100, outputSampleRate=16000)(audio) if need_16k else None
     effnet_emb = None
     musicnn_emb = None
 
@@ -487,7 +498,7 @@ def _analyze_essentia(audio, path, genres, moods, structure, chroma, bpm):
             log.warning("mood prediction failed for %s: %s", path, e)
 
     # Voice/instrumental: MusiCNN → classifier
-    if VOICE_MODEL is not None:
+    if run_extras and VOICE_MODEL is not None:
         try:
             if musicnn_emb is None:
                 musicnn_emb = VOICE_MODEL["embedding"](audio_16k)
@@ -502,7 +513,7 @@ def _analyze_essentia(audio, path, genres, moods, structure, chroma, bpm):
             log.warning("voice prediction failed for %s: %s", path, e)
 
     # Danceability: EffNetDiscogs → classifier
-    if DANCE_MODEL is not None:
+    if run_extras and DANCE_MODEL is not None:
         try:
             if effnet_emb is None:
                 effnet_emb = DANCE_MODEL["embedding"](audio_16k)
@@ -517,7 +528,7 @@ def _analyze_essentia(audio, path, genres, moods, structure, chroma, bpm):
             log.warning("danceability prediction failed for %s: %s", path, e)
 
     # Voice gender: EffNetDiscogs → classifier
-    if GENDER_MODEL is not None:
+    if run_extras and GENDER_MODEL is not None:
         try:
             if effnet_emb is None:
                 effnet_emb = GENDER_MODEL["embedding"](audio_16k)
@@ -532,7 +543,7 @@ def _analyze_essentia(audio, path, genres, moods, structure, chroma, bpm):
             log.warning("gender prediction failed for %s: %s", path, e)
 
     # Arousal/valence: MusiCNN → regression (valence, arousal 1-9)
-    if DEAM_MODEL is not None:
+    if run_extras and DEAM_MODEL is not None:
         try:
             if musicnn_emb is None:
                 musicnn_emb = DEAM_MODEL["embedding"](audio_16k)
@@ -543,7 +554,7 @@ def _analyze_essentia(audio, path, genres, moods, structure, chroma, bpm):
             log.warning("arousal/valence prediction failed for %s: %s", path, e)
 
     # Approachability: EffNetDiscogs → classifier
-    if APPROACH_MODEL is not None:
+    if run_extras and APPROACH_MODEL is not None:
         try:
             if effnet_emb is None:
                 effnet_emb = APPROACH_MODEL["embedding"](audio_16k)
@@ -558,7 +569,7 @@ def _analyze_essentia(audio, path, genres, moods, structure, chroma, bpm):
             log.warning("approachability prediction failed for %s: %s", path, e)
 
     # Engagement: EffNetDiscogs → classifier
-    if ENGAGE_MODEL is not None:
+    if run_extras and ENGAGE_MODEL is not None:
         try:
             if effnet_emb is None:
                 effnet_emb = ENGAGE_MODEL["embedding"](audio_16k)
@@ -573,7 +584,7 @@ def _analyze_essentia(audio, path, genres, moods, structure, chroma, bpm):
             log.warning("engagement prediction failed for %s: %s", path, e)
 
     # Timbre: EffNetDiscogs → classifier (bright/dark)
-    if TIMBRE_MODEL is not None:
+    if run_extras and TIMBRE_MODEL is not None:
         try:
             if effnet_emb is None:
                 effnet_emb = TIMBRE_MODEL["embedding"](audio_16k)
@@ -648,23 +659,30 @@ def _analyze_librosa(audio, path, genres, moods, structure, chroma, bpm):
 
 
 def _detect_structure_essentia(audio, es):
-    window = es.Windowing(type="blackman-harris", normalize=False)
+    window = es.Windowing(type="blackman-harris", normalized=False)
     spec = es.Spectrum()
     mfcc_comp = es.MFCC()
     frame_size = 2048
     hop_size = 512
+    frame_gen = getattr(es, "FrameGenerator", None) or es.Frame
     features = []
-    for i, frame in enumerate(es.Frame(audio, frameSize=frame_size, hopSize=hop_size)):
+    for frame in frame_gen(audio, frameSize=frame_size, hopSize=hop_size):
         w = window(frame)
         s = spec(w)
-        m = mfcc_comp(s)
+        _, m = mfcc_comp(s)
         features.append(list(m))
     if len(features) < 10:
         return []
     import numpy as np
-    feat_matrix = np.array(features)
+    feat_matrix = np.array(features, dtype=np.float32)
+    stride = max(1, len(feat_matrix) // 400)
+    if stride > 1:
+        feat_matrix = feat_matrix[::stride]
+        hop_size *= stride
     feat_matrix = (feat_matrix - feat_matrix.mean(axis=0)) / (feat_matrix.std(axis=0) + 1e-8)
     n_frames = len(feat_matrix)
+    if n_frames < 10:
+        return []
     sim_matrix = np.dot(feat_matrix, feat_matrix.T) / feat_matrix.shape[1]
     segment_size = max(1, n_frames // 20)
     boundaries = [0]
