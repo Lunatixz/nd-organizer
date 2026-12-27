@@ -392,8 +392,8 @@ pub(super) fn _process_verify_results(
     // mount_point root (sidecar paths are remapped by sidecar_result_rel).
     let root = lib_root(library_id)?;
     let mode_apply = cfg.mode == Mode::Apply;
-    let write_budget = std::time::Duration::from_secs(10);
-    let write_start = std::time::SystemTime::now();
+    const FILE_WRITE_BUDGET_MS: u128 = 10_000;
+    let mut file_write_ms: u128 = 0;
     let mut processed = 0usize;
     let mut failed = 0usize;
     let mut filled = 0usize;
@@ -414,7 +414,6 @@ pub(super) fn _process_verify_results(
             .unwrap_or(idx);
         let rel = sidecar_result_rel(library_id, path);
         let key = file_key(library_id, &rel);
-        let mut entry_tags: Option<TrackTags> = None;
         if let Ok(Some(v)) = crate::store::kv().get(&key) {
             if let Ok(mut val) = serde_json::from_slice::<Value>(&v) {
                 if let Some(tags) = val.get_mut("tags") {
@@ -456,7 +455,8 @@ pub(super) fn _process_verify_results(
                             if let Some(artist) = candidate {
                                 t.insert("artist".into(), serde_json::Value::String(artist.clone()));
                                 filled += 1;
-                                if mode_apply && !past(write_start, write_budget) {
+                                if mode_apply && file_write_ms < FILE_WRITE_BUDGET_MS {
+                                    let wt = std::time::Instant::now();
                                     match crate::tags::fill_placeholder_artist(&root.join(&rel), &artist) {
                                         Ok(true) => written += 1,
                                         Ok(false) => {}
@@ -464,33 +464,32 @@ pub(super) fn _process_verify_results(
                                             "verify: fill artist {rel}: {e}"
                                         )),
                                     }
+                                    file_write_ms += wt.elapsed().as_millis();
                                 }
                             }
                         }
                         t.insert("_acoustid_checked".into(), serde_json::Value::Bool(true));
                     }
                 }
-                // A3: artist-fill wrote the file above — sync the entry's mtime
-                // to disk truth so the next index pass keeps _acoustid_checked
-                // instead of dropping it (mtime-changed) and re-verifying forever.
-                val["mtime"] = serde_json::json!(file_mtime(&root.join(&rel)));
-                entry_tags = val
+                let entry_tags = val
                     .get("tags")
                     .and_then(|tg| serde_json::from_value::<TrackTags>(tg.clone()).ok());
+                // Stamp ND_ACOUSTID_CHECKED BEFORE recording mtime in KV so the
+                // next index pass sees the post-flag-write mtime instead of a
+                // stale value. Budget counts only file I/O (not KV round-trips).
+                if mode_apply
+                    && file_write_ms < FILE_WRITE_BUDGET_MS
+                    && !crate::organizer::force_unknown_artist(cfg, entry_tags.as_ref())
+                {
+                    let wt = std::time::Instant::now();
+                    if let Err(e) = crate::tags::mark_checked(&root.join(&rel), crate::tags::FLAG_ACOUSTID) {
+                        crate::wasm::log_warn(&format!("verify: acoustid flag {rel}: {e}"));
+                    }
+                    file_write_ms += wt.elapsed().as_millis();
+                }
+                // Sync the entry's mtime to disk truth after all file writes.
+                val["mtime"] = serde_json::json!(file_mtime(&root.join(&rel)));
                 let _ = crate::store::kv().set(&key, val.to_string().into_bytes());
-            }
-        }
-        // Per-track meta: AcoustID ran on this track. File-resident on purpose
-        // — a rename mints a fresh KV entry (no _acoustid_checked) and the
-        // send-gate drops flagged files instead of re-looking them up. Shares
-        // the artist-fill write budget; skipped for force-refingerprint
-        // candidates so that force gate keeps winning, and in dry-run.
-        if mode_apply
-            && !past(write_start, write_budget)
-            && !crate::organizer::force_unknown_artist(cfg, entry_tags.as_ref())
-        {
-            if let Err(e) = crate::tags::mark_checked(&root.join(&rel), crate::tags::FLAG_ACOUSTID) {
-                crate::wasm::log_warn(&format!("verify: acoustid flag {rel}: {e}"));
             }
         }
         processed += 1;

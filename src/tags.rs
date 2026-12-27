@@ -555,7 +555,7 @@ pub fn write_genre(path: &Path, genres: &[String]) -> Result<(), String> {
     }
     let genre_str = genres.join("; ");
     let mut tagged = lofty::read_from_path(path).map_err(|e| e.to_string())?;
-    let mut tag = tagged.primary_tag().ok_or("no tag block")?.to_owned();
+    let mut tag = writable_primary_tag(&tagged);
     tag.insert_text(ItemKey::Genre, genre_str);
     let _ = tagged.insert_tag(tag);
     save_tagged_atomic(&tagged, path)
@@ -800,13 +800,46 @@ pub fn checked_in_tag(tag: &Tag, flag: &str) -> bool {
         .is_some_and(|v| !v.trim().is_empty())
 }
 
+/// Return a writable primary tag (never ID3v1 — creates an ID3v2 / Vorbis /
+/// MP4 tag when a file is untagged or ID3v1-only, preserving basic ID3v1 fields).
+fn writable_primary_tag(tagged: &lofty::file::TaggedFile) -> Tag {
+    use lofty::tag::TagType;
+    if let Some(tg) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
+        if tg.tag_type() != TagType::Id3v1 {
+            return tg.to_owned();
+        }
+        let mut out = Tag::new(TagType::Id3v2);
+        if let Some(v) = tg.title() {
+            out.set_title(v.to_string());
+        }
+        if let Some(v) = tg.artist() {
+            out.set_artist(v.to_string());
+        }
+        if let Some(v) = tg.album() {
+            out.set_album(v.to_string());
+        }
+        if let Some(v) = tg.genre() {
+            out.set_genre(v.to_string());
+        }
+        if let Some(v) = tg.track() {
+            out.set_track(v);
+        }
+        let yr = get_str_any(tg, &[ItemKey::RecordingDate, ItemKey::Year]);
+        if !yr.is_empty() {
+            let _ = insert_text_any(&mut out, &[ItemKey::RecordingDate, ItemKey::Year], yr);
+        }
+        return out;
+    }
+    Tag::new(tagged.primary_tag_type())
+}
+
 /// Persist a check flag after a successful evaluation. The flag lives in the
 /// FILE, so organizer renames/moves can't lose it — unlike the KV cache which
 /// is keyed by absolute path and missed after every move, forcing a re-eval
 /// of the same track on every pass.
 pub fn mark_checked(path: &Path, flag: &str) -> Result<(), String> {
     let mut tagged = lofty::read_from_path(path).map_err(|e| e.to_string())?;
-    let mut tag = tagged.primary_tag().ok_or("no tag block")?.to_owned();
+    let mut tag = writable_primary_tag(&tagged);
     if checked_in_tag(&tag, flag) {
         return Ok(());
     }
@@ -826,7 +859,7 @@ pub fn ensure_holiday_tags(path: &Path) -> Result<bool, String> {
         "hanukkah", "hannukah", "chanukah", "kwanzaa", "navidad", "seasonal",
     ];
     let mut tagged = lofty::read_from_path(path).map_err(|e| e.to_string())?;
-    let mut tag = tagged.primary_tag().ok_or("no tag block")?.to_owned();
+    let mut tag = writable_primary_tag(&tagged);
     let mut changed = false;
 
     if !checked_in_tag(&tag, FLAG_HOLIDAY)
@@ -1119,6 +1152,44 @@ mod verify_gate_tests {
 
         // Second call is a no-op (no duplicate Holiday tokens).
         assert!(!super::ensure_holiday_tags(&path).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mark_checked_upgrades_id3v1_only_mp3() {
+        use lofty::prelude::*;
+        let dir = std::env::temp_dir().join(format!(
+            "nd-org-id3v1-upgrade-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("v1only.mp3");
+        let mut mp3 = Vec::new();
+        for _ in 0..2 {
+            let mut frame = vec![0u8; 417];
+            frame[0] = 0xFF;
+            frame[1] = 0xFB;
+            frame[2] = 0x90;
+            frame[3] = 0x00;
+            mp3.extend_from_slice(&frame);
+        }
+        std::fs::write(&path, &mp3).unwrap();
+
+        let mut tagged = lofty::read_from_path(&path).unwrap();
+        let mut v1 = Tag::new(TagType::Id3v1);
+        v1.set_title("Legacy Title".to_string());
+        v1.set_artist("Legacy Artist".to_string());
+        tagged.insert_tag(v1);
+        super::save_tagged_atomic(&tagged, &path).unwrap();
+
+        super::mark_checked(&path, super::FLAG_ACOUSTID).expect("should upgrade ID3v1 -> ID3v2");
+        assert!(super::is_checked(&path, super::FLAG_ACOUSTID));
+
+        let reloaded = lofty::read_from_path(&path).unwrap();
+        let tg = reloaded.primary_tag().unwrap();
+        assert_eq!(tg.tag_type(), TagType::Id3v2);
+        assert_eq!(tg.title().as_deref(), Some("Legacy Title"));
+        assert_eq!(tg.artist().as_deref(), Some("Legacy Artist"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
