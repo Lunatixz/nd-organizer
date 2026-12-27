@@ -38,7 +38,9 @@
 import json
 import logging
 import os
+import random
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -92,7 +94,132 @@ COVERAGE = {
 # the ND_HOLIDAY / ND_CLASSICAL tags. One checkbox drives both lists; drops
 # follow the same per-list COVERAGE groups as the keyword filter.
 HC_FILTER_ENABLED = False
-HC_TITLES = set()
+HOLIDAY_TITLES = set()
+CLASSICAL_TITLES = set()
+HOLIDAY_MIX_MODE = "off"       # "off" | "seasonal" | "always"
+HOLIDAY_MIX_RATIO = 0.2        # target fraction of queue tracks (0.05..0.5)
+HOLIDAY_SEASON_START = "11-25" # MM-DD
+HOLIDAY_SEASON_END = "12-31"   # MM-DD (wrap-around like 01-06 supported)
+HOLIDAY_POOL = []              # cached holiday track dicts from Navidrome
+HOLIDAY_POOL_TS = 0.0
+HOLIDAY_POOL_LOCK = threading.Lock()
+HOLIDAY_INJECTED = 0
+
+
+def is_holiday_mix_active(now=None):
+    """Return True when holiday queue injection is active."""
+    if HOLIDAY_MIX_MODE == "always":
+        return True
+    if HOLIDAY_MIX_MODE != "seasonal":
+        return False
+    cur = time.strftime("%m-%d", now or time.localtime())
+    start = HOLIDAY_SEASON_START
+    end = HOLIDAY_SEASON_END
+    if start <= end:
+        return start <= cur <= end
+    # Wrap-around across New Year (e.g. 11-25 .. 01-06).
+    return cur >= start or cur <= end
+
+
+def _is_holiday_song(song):
+    if not isinstance(song, dict):
+        return False
+    title = str(song.get("title") or "").strip().lower()
+    genre = str(song.get("genre") or "").strip().lower()
+    if title in HOLIDAY_TITLES:
+        return True
+    return any(g in genre for g in ("holiday", "christmas", "xmas", "seasonal", "yuletide"))
+
+
+def _fetch_holiday_pool(query_string):
+    """Fetch and cache (15 min) holiday tracks from Navidrome using the caller's auth params."""
+    global HOLIDAY_POOL, HOLIDAY_POOL_TS
+    now = time.time()
+    if HOLIDAY_POOL and now - HOLIDAY_POOL_TS < 900:
+        return HOLIDAY_POOL
+    if not query_string:
+        return HOLIDAY_POOL
+    qs = urllib.parse.parse_qs(query_string)
+    auth = {k: qs[k][0] for k in ("u", "t", "s", "p", "v", "c") if k in qs and qs[k]}
+    if "u" not in auth:
+        return HOLIDAY_POOL
+    auth.setdefault("v", "1.16.1")
+    auth.setdefault("c", "nd-organizer-proxy")
+    auth["f"] = "json"
+    with HOLIDAY_POOL_LOCK:
+        if HOLIDAY_POOL and time.time() - HOLIDAY_POOL_TS < 900:
+            return HOLIDAY_POOL
+        seen = set()
+        pool = []
+        for genre in ("Holiday", "Christmas"):
+            params = dict(auth, genre=genre, count="100")
+            url = f"{NAVIDROME_URL}/rest/getSongsByGenre?{urllib.parse.urlencode(params)}"
+            try:
+                with urllib.request.urlopen(url, timeout=10) as r:
+                    data = json.loads(r.read().decode("utf-8", "replace"))
+                songs = (
+                    data.get("subsonic-response", {})
+                    .get("songsByGenre", {})
+                    .get("song", [])
+                )
+                for s in songs:
+                    if not isinstance(s, dict):
+                        continue
+                    sid = str(s.get("id") or "")
+                    if not sid or sid in seen or sid in EXCLUDED:
+                        continue
+                    seen.add(sid)
+                    pool.append(s)
+            except Exception as e:
+                log.debug("holiday pool fetch (%s) failed: %s", genre, e)
+        if pool:
+            HOLIDAY_POOL = pool
+            HOLIDAY_POOL_TS = time.time()
+        return HOLIDAY_POOL
+
+
+def inject_holiday_songs(songs, pool, ratio):
+    """Interleave holiday tracks evenly into an auto-queue song list.
+    Returns (new_list, injected_count).
+    """
+    if not isinstance(songs, list) or len(songs) < 2 or not pool:
+        return songs, 0
+    existing_ids = {str(s.get("id") or "") for s in songs if isinstance(s, dict)}
+    already = sum(1 for s in songs if _is_holiday_song(s))
+    target = max(1, int(round(len(songs) * max(0.05, min(0.5, ratio)))))
+    need = target - already
+    if need <= 0:
+        return songs, 0
+    cands = [s for s in pool if str(s.get("id") or "") not in existing_ids and str(s.get("id") or "") not in EXCLUDED]
+    if not cands:
+        return songs, 0
+    random.shuffle(cands)
+    pick = cands[:need]
+    out = list(songs)
+    # Insert evenly spaced without modifying position 0.
+    step = max(1, len(out) // len(pick))
+    for i, hs in enumerate(pick):
+        pos = min(len(out), (i + 1) * step + i)
+        out.insert(pos, hs)
+    return out, len(pick)
+
+
+def _inject_holiday_into_response(obj, pool, ratio):
+    """Walk response dict and inject holiday songs into REORDER_CONTAINERS."""
+    injected = 0
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k in REORDER_CONTAINERS and isinstance(v, dict):
+                for ck in ("song", "entry", "child"):
+                    if isinstance(v.get(ck), list):
+                        v[ck], n = inject_holiday_songs(v[ck], pool, ratio)
+                        injected += n
+            else:
+                injected += _inject_holiday_into_response(v, pool, ratio)
+    elif isinstance(obj, list):
+        for it in obj:
+            injected += _inject_holiday_into_response(it, pool, ratio)
+    return injected
 
 STARTED = time.time()
 REQUESTS = 0
@@ -237,6 +364,7 @@ def filter_json(obj, own_key=None, kw_on=True, hc_on=False):
     enabled those checkboxes). Reordering by weight stays limited to
     auto-queue containers so album track order is preserved.
     """
+    mix_active = is_holiday_mix_active()
     if isinstance(obj, dict):
         new = {k: filter_json(v, k, kw_on, hc_on) for k, v in obj.items()}
         drop_keyword = kw_on and KEYWORD_FILTER_ENABLED
@@ -252,14 +380,16 @@ def filter_json(obj, own_key=None, kw_on=True, hc_on=False):
                 if not is_song(it):
                     kept.append(it)
                     continue
+                tl = it.get("title", "").strip().lower()
+                is_hol = _is_holiday_song(it)
                 if is_skip_heavy(it):
                     if reorder and SKIP_MODE == "exclude":
                         _record_drop(it, "excluded")
                         continue
-                elif drop_keyword and is_filler(it.get("title", ""), it.get("genre", "")):
+                elif drop_keyword and not (mix_active and is_hol) and is_filler(it.get("title", ""), it.get("genre", "")):
                     _record_drop(it, "keyword")
                     continue
-                elif drop_category and it.get("title", "").strip().lower() in HC_TITLES:
+                elif drop_category and ((not mix_active and tl in HOLIDAY_TITLES) or tl in CLASSICAL_TITLES):
                     # "keyword" reason reused — same drop accounting, no new
                     # counter shape for the dashboard to learn.
                     _record_drop(it, "keyword")
@@ -286,13 +416,15 @@ def filter_json(obj, own_key=None, kw_on=True, hc_on=False):
                 if not isinstance(entry, dict) or not is_song(entry):
                     kept.append(item)
                     continue
+                tl = entry.get("title", "").strip().lower()
+                is_hol = _is_holiday_song(entry)
                 if is_skip_heavy(entry) and SKIP_MODE == "exclude":
                     _record_drop(entry, "excluded")
                     continue
-                if drop_keyword and is_filler(entry.get("title", ""), entry.get("genre", "")):
+                if drop_keyword and not (mix_active and is_hol) and is_filler(entry.get("title", ""), entry.get("genre", "")):
                     _record_drop(entry, "keyword")
                     continue
-                if drop_category and entry.get("title", "").strip().lower() in HC_TITLES:
+                if drop_category and ((not mix_active and tl in HOLIDAY_TITLES) or tl in CLASSICAL_TITLES):
                     _record_drop(entry, "keyword")
                     continue
                 kept.append(item)
@@ -339,7 +471,8 @@ FILTER_CACHE_PATH = os.environ.get("FILTER_CACHE_PATH", "/tmp/nd-proxy-filters.j
 
 
 def _apply_filter_payload(body):
-    global EXCLUDED, WEIGHTS, KEYWORDS, KEYWORD_FILTER_ENABLED, SKIP_MODE, LAST_PUBLISH_TS, HC_FILTER_ENABLED, HC_TITLES
+    global EXCLUDED, WEIGHTS, KEYWORDS, KEYWORD_FILTER_ENABLED, SKIP_MODE, LAST_PUBLISH_TS, HC_FILTER_ENABLED, HOLIDAY_TITLES, CLASSICAL_TITLES
+    global HOLIDAY_MIX_MODE, HOLIDAY_MIX_RATIO, HOLIDAY_SEASON_START, HOLIDAY_SEASON_END
     ids = body.get("excluded") or []
     EXCLUDED = {str(i) for i in ids if isinstance(i, (str, int))}
     weights = {}
@@ -359,12 +492,25 @@ def _apply_filter_payload(body):
         KEYWORD_FILTER_ENABLED = bool(body["keywordFilter"])
     if "filterHolidayClassical" in body:
         HC_FILTER_ENABLED = bool(body["filterHolidayClassical"])
-    titles = set()
-    for key in ("holidayTitles", "classicalTitles"):
-        arr = body.get(key)
-        if isinstance(arr, list):
-            titles.update(str(t).strip().lower() for t in arr if str(t).strip())
-    HC_TITLES = titles
+    h_arr = body.get("holidayTitles")
+    if isinstance(h_arr, list):
+        HOLIDAY_TITLES = {str(t).strip().lower() for t in h_arr if str(t).strip()}
+    c_arr = body.get("classicalTitles")
+    if isinstance(c_arr, list):
+        CLASSICAL_TITLES = {str(t).strip().lower() for t in c_arr if str(t).strip()}
+    hmm = body.get("holidayMixMode")
+    if isinstance(hmm, str) and hmm.lower() in ("off", "seasonal", "always"):
+        HOLIDAY_MIX_MODE = hmm.lower()
+    hmr = body.get("holidayMixRatio")
+    if hmr is not None:
+        try:
+            HOLIDAY_MIX_RATIO = max(0.05, min(0.5, float(hmr)))
+        except (TypeError, ValueError):
+            pass
+    for field, gname in (("holidaySeasonStart", "HOLIDAY_SEASON_START"), ("holidaySeasonEnd", "HOLIDAY_SEASON_END")):
+        val = body.get(field)
+        if isinstance(val, str) and len(val.strip()) == 5 and val.strip()[2] == "-":
+            globals()[gname] = val.strip()
     cov = body.get("coverage")
     if isinstance(cov, dict):
         for k, v in cov.items():
@@ -411,7 +557,7 @@ class Handler(BaseHTTPRequestHandler):
         log.info("http %s%s", msg, extra)
 
     def _handle(self, method):
-        global REQUESTS, LAST_REQUEST_TS, ERRORS
+        global REQUESTS, LAST_REQUEST_TS, ERRORS, HOLIDAY_INJECTED
         self._t0 = time.time()
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
@@ -466,7 +612,12 @@ class Handler(BaseHTTPRequestHandler):
                 "weights": len(WEIGHTS),
                 "keywordFilter": KEYWORD_FILTER_ENABLED,
                 "holidayClassicalFilter": HC_FILTER_ENABLED,
-                "holidayClassicalTitles": len(HC_TITLES),
+                "holidayClassicalTitles": len(HOLIDAY_TITLES | CLASSICAL_TITLES),
+                "holidayMixMode": HOLIDAY_MIX_MODE,
+                "holidayMixActive": is_holiday_mix_active(),
+                "holidayMixRatio": HOLIDAY_MIX_RATIO,
+                "holidayPoolSize": len(HOLIDAY_POOL),
+                "holidayInjected": HOLIDAY_INJECTED,
                 "coverage": dict(COVERAGE),
                 "skipMode": SKIP_MODE,
                 "streams": list(STREAMS),
@@ -541,6 +692,13 @@ class Handler(BaseHTTPRequestHandler):
                     kw_on = KEYWORD_FILTER_ENABLED and COVERAGE.get(group, True)
                     hc_on = HC_FILTER_ENABLED and COVERAGE.get(group, True)
                     obj = filter_json(obj, None, kw_on, hc_on)
+                    if is_holiday_mix_active() and not path.rstrip("/").endswith("/getSongsByGenre"):
+                        pool = _fetch_holiday_pool(query)
+                        if pool:
+                            inj = _inject_holiday_into_response(obj, pool, HOLIDAY_MIX_RATIO)
+                            if inj > 0:
+                                HOLIDAY_INJECTED += inj
+                                log.info("injected %d holiday song(s) into %s %s", inj, method, path)
                     after = _count_songs(obj)
                     if before != after:
                         log.info("filtered %s %s: removed %d of %d songs", method, path, before - after, before)
@@ -611,14 +769,14 @@ class Handler(BaseHTTPRequestHandler):
                 len(EXCLUDED),
                 len(WEIGHTS),
                 len(KEYWORDS),
-                len(HC_TITLES),
+                len(HOLIDAY_TITLES | CLASSICAL_TITLES),
                 HC_FILTER_ENABLED,
                 KEYWORD_FILTER_ENABLED,
                 COVERAGE,
                 SKIP_MODE,
             )
             out = json.dumps(
-                {"ok": True, "excluded": len(EXCLUDED), "weights": len(WEIGHTS), "keywords": len(KEYWORDS), "holidayClassical": len(HC_TITLES), "hcFilter": HC_FILTER_ENABLED, "coverage": COVERAGE, "skipMode": SKIP_MODE}
+                {"ok": True, "excluded": len(EXCLUDED), "weights": len(WEIGHTS), "keywords": len(KEYWORDS), "holidayClassical": len(HOLIDAY_TITLES | CLASSICAL_TITLES), "hcFilter": HC_FILTER_ENABLED, "holidayMixMode": HOLIDAY_MIX_MODE, "holidayMixActive": is_holiday_mix_active(), "coverage": COVERAGE, "skipMode": SKIP_MODE}
             ).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")

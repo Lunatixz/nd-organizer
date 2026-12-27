@@ -817,6 +817,56 @@ pub fn mark_checked(path: &Path, flag: &str) -> Result<(), String> {
     save_tagged_atomic(&tagged, path)
 }
 
+/// Ensure a holiday track carries `ND_HOLIDAY=1`, a holiday token in `Genre`,
+/// and `Holiday` in `Mood` (single atomic write; no-op if already present).
+/// Returns `Ok(true)` if any tag was added/updated.
+pub fn ensure_holiday_tags(path: &Path) -> Result<bool, String> {
+    const HOLIDAY_GENRE_TOKENS: &[&str] = &[
+        "christmas", "xmas", "holiday", "festive", "yuletide",
+        "hanukkah", "hannukah", "chanukah", "kwanzaa", "navidad", "seasonal",
+    ];
+    let mut tagged = lofty::read_from_path(path).map_err(|e| e.to_string())?;
+    let mut tag = tagged.primary_tag().ok_or("no tag block")?.to_owned();
+    let mut changed = false;
+
+    if !checked_in_tag(&tag, FLAG_HOLIDAY)
+        && insert_text_any(&mut tag, &[ItemKey::Unknown(FLAG_HOLIDAY.into())], "1")
+    {
+        changed = true;
+    }
+
+    let cur_genre = tag.genre().map(|s| s.to_string()).unwrap_or_default();
+    let cur_genre_low = cur_genre.to_lowercase();
+    if !HOLIDAY_GENRE_TOKENS.iter().any(|tok| cur_genre_low.contains(tok)) {
+        let new_genre = if cur_genre.trim().is_empty() {
+            "Holiday".to_string()
+        } else {
+            format!("{}; Holiday", cur_genre.trim())
+        };
+        tag.set_genre(new_genre);
+        changed = true;
+    }
+
+    let cur_mood = get_str_any(&tag, &[ItemKey::Mood]);
+    if !cur_mood.to_lowercase().contains("holiday") {
+        let new_mood = if cur_mood.trim().is_empty() {
+            "Holiday".to_string()
+        } else {
+            format!("{}; Holiday", cur_mood.trim())
+        };
+        if insert_text_any(&mut tag, &[ItemKey::Mood], &new_mood) {
+            changed = true;
+        }
+    }
+
+    if !changed {
+        return Ok(false);
+    }
+    let _ = tagged.insert_tag(tag);
+    save_tagged_atomic(&tagged, path)?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod unknown_artist_tests {
     use super::is_unknown_artist;
@@ -1031,6 +1081,44 @@ mod verify_gate_tests {
             reloaded.primary_tag().and_then(|t| t.title()).as_deref(),
             Some("Atomic Title")
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_holiday_tags_writes_and_is_idempotent() {
+        use lofty::prelude::*;
+        let dir = std::env::temp_dir().join(format!(
+            "nd-org-holiday-tags-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("song.mp3");
+        let mut mp3 = Vec::new();
+        for _ in 0..2 {
+            let mut frame = vec![0u8; 417];
+            frame[0] = 0xFF;
+            frame[1] = 0xFB;
+            frame[2] = 0x90;
+            frame[3] = 0x00;
+            mp3.extend_from_slice(&frame);
+        }
+        std::fs::write(&path, &mp3).unwrap();
+
+        let mut tagged = lofty::read_from_path(&path).unwrap();
+        let mut tag = Tag::new(TagType::Id3v2);
+        tag.set_genre("Pop".to_string());
+        tagged.insert_tag(tag);
+        super::save_tagged_atomic(&tagged, &path).unwrap();
+
+        assert!(super::ensure_holiday_tags(&path).unwrap());
+        let reloaded = lofty::read_from_path(&path).unwrap();
+        let tg = reloaded.primary_tag().unwrap();
+        assert!(super::checked_in_tag(tg, super::FLAG_HOLIDAY));
+        assert_eq!(tg.genre().as_deref(), Some("Pop; Holiday"));
+        assert_eq!(super::get_str_any(tg, &[ItemKey::Mood]), "Holiday");
+
+        // Second call is a no-op (no duplicate Holiday tokens).
+        assert!(!super::ensure_holiday_tags(&path).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

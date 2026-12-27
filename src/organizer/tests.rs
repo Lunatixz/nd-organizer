@@ -35,6 +35,19 @@
         assert!(!is_classical(&tags("Rock", "Bohemian Rhapsody", "")));
         assert!(!is_classical(&tags("", "Symphony of Destruction", "")));
         assert!(!is_classical(&tags("", "Prelude in C", "")));
+        // Expanded holiday detection + apostrophe normalization + artist check.
+        assert!(is_holiday(&tags("", "It\u{2019}s Beginning to Look a Lot Like Christmas", "")));
+        assert!(is_holiday(&tags("", "Carol of the Bells", "")));
+        assert!(is_holiday(&tags("", "Mele Kalikimaka", "")));
+        assert!(is_holiday(&tags("Seasonal", "Winter Song", "")));
+        assert!(is_holiday(&tags("", "Grandma", "Reindeer Games")));
+        assert!(is_holiday(&crate::tags::TrackTags {
+            artist: "The Christmas Choir".into(),
+            ..Default::default()
+        }));
+        // Precision guards stay intact.
+        assert!(!is_holiday(&tags("Rock", "Supersonic", "Noel Gallagher")));
+        assert!(!is_holiday(&tags("Pop", "Holiday", "Madonna")));
     }
 
     #[test]

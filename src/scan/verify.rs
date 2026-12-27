@@ -320,47 +320,51 @@ pub fn verify_step(
 /// simply not marked, so a later genre/title fill classifies them on the
 /// next pass. Returns the written flag names for logging.
 pub(super) fn classify_music_category(abs: &Path, t: &TrackTags) -> Vec<&'static str> {
-    let checks = [
-        (
-            crate::tags::FLAG_HOLIDAY,
-            crate::organizer::is_holiday(t),
-            "ndcat.holiday",
-        ),
-        (
-            crate::tags::FLAG_CLASSICAL,
-            crate::organizer::is_classical(t),
-            "ndcat.classical",
-        ),
-    ];
     let mut wrote = Vec::new();
-    for (flag, matched, registry) in checks {
-        if !matched || crate::tags::is_checked(abs, flag) {
-            continue;
+    let register_title = |registry: &str, title: &str| {
+        let title = title.trim();
+        if title.is_empty() {
+            return;
         }
-        if let Err(e) = crate::tags::mark_checked(abs, flag) {
-            crate::wasm::log_warn(&format!("{flag} mark {}: {e}", abs.display()));
-            continue;
-        }
-        // Registry of titles for the proxy push — title-keyed (not path) so
-        // organizer moves never invalidate it.
-        let title = t.title.trim();
-        if !title.is_empty() {
-            let kv = crate::store::kv();
-            let mut titles: Vec<String> = kv
-                .get(registry)
-                .ok()
-                .flatten()
-                .and_then(|v| serde_json::from_slice(&v).ok())
-                .unwrap_or_default();
-            if !titles.iter().any(|x| x == title) {
-                titles.push(title.to_string());
-                if let Ok(v) = serde_json::to_vec(&titles) {
-                    let _ = kv.set(registry, v);
-                }
+        let kv = crate::store::kv();
+        let mut titles: Vec<String> = kv
+            .get(registry)
+            .ok()
+            .flatten()
+            .and_then(|v| serde_json::from_slice(&v).ok())
+            .unwrap_or_default();
+        if !titles.iter().any(|x| x == title) {
+            titles.push(title.to_string());
+            if let Ok(v) = serde_json::to_vec(&titles) {
+                let _ = kv.set(registry, v);
             }
         }
-        crate::wasm::log_info(&format!("{flag}: {title}"));
-        wrote.push(flag);
+    };
+
+    if crate::organizer::is_holiday(t) {
+        match crate::tags::ensure_holiday_tags(abs) {
+            Ok(true) => {
+                crate::wasm::log_info(&format!("{}: {}", crate::tags::FLAG_HOLIDAY, t.title.trim()));
+                wrote.push(crate::tags::FLAG_HOLIDAY);
+            }
+            Ok(false) => {}
+            Err(e) => crate::wasm::log_warn(&format!("{} tag {}: {e}", crate::tags::FLAG_HOLIDAY, abs.display())),
+        }
+        // Always ensure title is registered in ndcat.holiday (even if tag was stamped earlier).
+        register_title("ndcat.holiday", &t.title);
+    }
+
+    if crate::organizer::is_classical(t) {
+        if !crate::tags::is_checked(abs, crate::tags::FLAG_CLASSICAL) {
+            match crate::tags::mark_checked(abs, crate::tags::FLAG_CLASSICAL) {
+                Ok(()) => {
+                    crate::wasm::log_info(&format!("{}: {}", crate::tags::FLAG_CLASSICAL, t.title.trim()));
+                    wrote.push(crate::tags::FLAG_CLASSICAL);
+                }
+                Err(e) => crate::wasm::log_warn(&format!("{} mark {}: {e}", crate::tags::FLAG_CLASSICAL, abs.display())),
+            }
+        }
+        register_title("ndcat.classical", &t.title);
     }
     wrote
 }

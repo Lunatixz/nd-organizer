@@ -1363,20 +1363,23 @@ pub mod host_stats {
         }
         let kw_on = cfg.keyword_filter_enabled;
         let mode = cfg.skip_content_mode;
-        if !kw_on && mode == SkipContentMode::None && !cfg.filter_holiday_classical {
+        let mix_on = cfg.holiday_mix_mode != "off";
+        if !kw_on && mode == SkipContentMode::None && !cfg.filter_holiday_classical && !mix_on {
             return Ok(0);
         }
         // Holiday/classical title sets from the classification registries —
-        // title-keyed so organizer moves never invalidate them. Pushed only
-        // while the checkbox is on (empty otherwise clears the proxy side).
+        // title-keyed so organizer moves never invalidate them. Holiday titles
+        // are pushed whenever either HC filter or holiday mix is enabled.
         let hc_on = cfg.filter_holiday_classical;
-        let (mut holiday_titles, mut classical_titles): (Vec<String>, Vec<String>) = if hc_on {
-            (
-                registry_titles("ndcat.holiday"),
-                registry_titles("ndcat.classical"),
-            )
+        let mut holiday_titles: Vec<String> = if hc_on || mix_on {
+            registry_titles("ndcat.holiday")
         } else {
-            (Vec::new(), Vec::new())
+            Vec::new()
+        };
+        let mut classical_titles: Vec<String> = if hc_on {
+            registry_titles("ndcat.classical")
+        } else {
+            Vec::new()
         };
         holiday_titles.sort_unstable();
         holiday_titles.dedup();
@@ -1419,6 +1422,10 @@ pub mod host_stats {
             "filterHolidayClassical": hc_on,
             "holidayTitles": holiday_titles,
             "classicalTitles": classical_titles,
+            "holidayMixMode": cfg.holiday_mix_mode,
+            "holidayMixRatio": cfg.holiday_mix_ratio,
+            "holidaySeasonStart": cfg.holiday_season_start,
+            "holidaySeasonEnd": cfg.holiday_season_end,
             "coverage": {
                 "suggested": cfg.filter_suggested,
                 "playlists": cfg.filter_playlists,

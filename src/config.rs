@@ -170,6 +170,14 @@ pub struct Config {
     /// per-list coverage checkboxes as the keyword filter, but is its own
     /// master toggle.
     pub filter_holiday_classical: bool,
+    /// Insert holiday music into auto-queues: "off" | "seasonal" | "always".
+    pub holiday_mix_mode: String,
+    /// Target fraction of auto-queue tracks to be holiday music (0.05..=0.5).
+    pub holiday_mix_ratio: f64,
+    /// Seasonal start date (MM-DD, e.g. "11-25").
+    pub holiday_season_start: String,
+    /// Seasonal end date (MM-DD, e.g. "12-31"; wrap-around like "01-06" supported).
+    pub holiday_season_end: String,
     /// How much skip-heavy (low-star) content may appear in queued lists:
     /// none / exclude / third / lessThanHalf / half. The proxy enforces it.
     pub skip_content_mode: SkipContentMode,
@@ -497,6 +505,10 @@ impl Default for Config {
             filter_albums: false,
             filter_search: false,
             filter_holiday_classical: false,
+            holiday_mix_mode: "off".into(),
+            holiday_mix_ratio: 0.2,
+            holiday_season_start: "11-25".into(),
+            holiday_season_end: "12-31".into(),
             skip_content_mode: SkipContentMode::LessThanHalf,
             skip_heavy_ratio: 0.6,
             filter_url: "http://nd-organizer-proxy:4534".into(),
@@ -650,6 +662,7 @@ const CONFIG_KEYS: &[&str] = &[
     "skipThresholdPercent", "keywordFilterEnabled", "skipContentMode",
         "skipHeavyRatio", "filterUrl", "filterSuggested", "filterPlaylists",
         "filterLive", "filterAlbums", "filterSearch", "filterHolidayClassical",
+        "holidayMixMode", "holidayMixRatio", "holidaySeasonStart", "holidaySeasonEnd",
         "starTallyEnabled", "starHalfPlayPercent",
     "starFullPlayPercent", "starIgnorePercent", "starMinSamples",
     "lovedThresholdStars", "lovedBaseStars", "playsPerStarStep",
@@ -859,6 +872,30 @@ impl Config {
         c.filter_albums = bool(map, "filterAlbums", c.filter_albums);
         c.filter_search = bool(map, "filterSearch", c.filter_search);
         c.filter_holiday_classical = bool(map, "filterHolidayClassical", c.filter_holiday_classical);
+        if let Some(v) = map.get("holidayMixMode") {
+            let s = v.trim().to_ascii_lowercase();
+            c.holiday_mix_mode = match s.as_str() {
+                "seasonal" | "always" => s,
+                _ => "off".into(),
+            };
+        }
+        if let Some(v) = map.get("holidayMixRatio") {
+            if let Ok(r) = v.trim().parse::<f64>() {
+                c.holiday_mix_ratio = r.clamp(0.05, 0.5);
+            }
+        }
+        if let Some(v) = map.get("holidaySeasonStart") {
+            let s = v.trim();
+            if !s.is_empty() {
+                c.holiday_season_start = s.to_string();
+            }
+        }
+        if let Some(v) = map.get("holidaySeasonEnd") {
+            let s = v.trim();
+            if !s.is_empty() {
+                c.holiday_season_end = s.to_string();
+            }
+        }
         if let Some(v) = map.get("skipContentMode") {
             c.skip_content_mode = SkipContentMode::parse(v);
         }
@@ -1496,6 +1533,26 @@ mod tests {
                 "manifest setting `{key}` missing from CONFIG_KEYS - the UI toggle would do nothing"
             );
         }
+    }
+
+    #[test]
+    fn holiday_mix_config_defaults_and_parsing() {
+        let d = Config::default();
+        assert_eq!(d.holiday_mix_mode, "off");
+        assert!((d.holiday_mix_ratio - 0.2).abs() < 1e-9);
+        assert_eq!(d.holiday_season_start, "11-25");
+        assert_eq!(d.holiday_season_end, "12-31");
+
+        let c = Config::from_map(&map(&[
+            ("holidayMixMode", "seasonal"),
+            ("holidayMixRatio", "0.9"),
+            ("holidaySeasonStart", "12-01"),
+            ("holidaySeasonEnd", "01-06"),
+        ]));
+        assert_eq!(c.holiday_mix_mode, "seasonal");
+        assert!((c.holiday_mix_ratio - 0.5).abs() < 1e-9);
+        assert_eq!(c.holiday_season_start, "12-01");
+        assert_eq!(c.holiday_season_end, "01-06");
     }
 }
 

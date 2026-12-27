@@ -319,6 +319,37 @@
           "default": false,
           "description": "Drop holiday and classical tracks from returns. The plugin classifies each file into the ND_HOLIDAY / ND_CLASSICAL tags (genre + title analysis) and the proxy drops matching titles from the request groups ticked above (same per-list coverage as the keyword filter). Off = no category filtering."
         },
+        "holidayMixMode": {
+          "type": "string",
+          "title": "Insert holiday music into queues",
+          "default": "off",
+          "oneOf": [
+            { "const": "off", "title": "Off" },
+            { "const": "seasonal", "title": "Seasonal (between start & end dates)" },
+            { "const": "always", "title": "Always" }
+          ],
+          "description": "Insert holiday music into auto-queues (`off`, `seasonal`, or `always`). While active, overrides holiday filtering so holiday tracks play."
+        },
+        "holidayMixRatio": {
+          "type": "number",
+          "title": "Holiday mix ratio",
+          "minimum": 0.05,
+          "maximum": 0.5,
+          "default": 0.2,
+          "description": "Target fraction of auto-queue tracks to be holiday music (e.g. 0.2 = ~1 holiday track every 5 songs)."
+        },
+        "holidaySeasonStart": {
+          "type": "string",
+          "title": "Holiday season start (MM-DD)",
+          "default": "11-25",
+          "description": "Season start date (`MM-DD`, e.g. `11-25`)."
+        },
+        "holidaySeasonEnd": {
+          "type": "string",
+          "title": "Holiday season end (MM-DD)",
+          "default": "12-31",
+          "description": "Season end date (`MM-DD`, e.g. `12-31`; wrap-around like `01-06` supported)."
+        },
         "skipContentMode": {
           "type": "string",
           "title": "Limit skip-heavy content in queues",
@@ -2843,6 +2874,53 @@
             {
               "type": "Control",
               "scope": "#/properties/filterHolidayClassical"
+            },
+            {
+              "type": "HorizontalLayout",
+              "elements": [
+                {
+                  "type": "Control",
+                  "scope": "#/properties/holidayMixMode"
+                },
+                {
+                  "type": "Control",
+                  "scope": "#/properties/holidayMixRatio",
+                  "rule": {
+                    "effect": "SHOW",
+                    "condition": {
+                      "scope": "#/properties/holidayMixMode",
+                      "schema": { "enum": ["seasonal", "always"] }
+                    }
+                  }
+                }
+              ]
+            },
+            {
+              "type": "HorizontalLayout",
+              "elements": [
+                {
+                  "type": "Control",
+                  "scope": "#/properties/holidaySeasonStart",
+                  "rule": {
+                    "effect": "SHOW",
+                    "condition": {
+                      "scope": "#/properties/holidayMixMode",
+                      "schema": { "const": "seasonal" }
+                    }
+                  }
+                },
+                {
+                  "type": "Control",
+                  "scope": "#/properties/holidaySeasonEnd",
+                  "rule": {
+                    "effect": "SHOW",
+                    "condition": {
+                      "scope": "#/properties/holidayMixMode",
+                      "schema": { "const": "seasonal" }
+                    }
+                  }
+                }
+              ]
             },
             {
               "type": "HorizontalLayout",

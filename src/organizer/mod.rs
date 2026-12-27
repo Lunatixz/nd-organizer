@@ -619,32 +619,60 @@ const HOLIDAY_GENRES: &[&str] = &[
     "yuletide",
     "hanukkah",
     "hannukah",
+    "chanukah",
     "kwanzaa",
     "navidad",
+    "seasonal",
+    "winter holiday",
+    "christmas music",
+    "christmas/holiday",
+    "noel",
+    "noël",
+    "carol",
+    "weihnachten",
+    "jul",
 ];
 
 /// Title/album phrases for untagged holiday music. Curated: bare "holiday"
-/// excluded (Green Day/Madonna), "noel" excluded (Noel Gallagher) — the
+/// excluded (Green Day/Madonna), bare "noel" excluded (Noel Gallagher) — the
 /// specific phrases below carry the meaning safely.
 const HOLIDAY_TEXT: &[&str] = &[
     "christmas",
     "xmas",
+    "x-mas",
+    "x'mas",
     "silent night",
     "holy night",
+    "o holy night",
     "jingle",
     "sleigh",
     "rudolph",
+    "run rudolph",
     "frosty",
     "mistletoe",
     "winter wonderland",
     "feliz navidad",
     "auld lang syne",
+    "happy new year",
     "deck the halls",
     "drummer boy",
     "o come",
     "adeste fideles",
     "let it snow",
     "white christmas",
+    "blue christmas",
+    "last christmas",
+    "merry christmas",
+    "happy christmas",
+    "christmas tree",
+    "christmas eve",
+    "christmas time",
+    "christmas song",
+    "all i want for christmas",
+    "driving home for christmas",
+    "step into christmas",
+    "do they know it's christmas",
+    "fairytale of new york",
     "silver bells",
     "rockin around",
     "happy xmas",
@@ -652,18 +680,61 @@ const HOLIDAY_TEXT: &[&str] = &[
     "baby it's cold",
     "here comes santa",
     "santa claus",
-    "krampus",
+    "santa tell me",
+    "santa baby",
+    "underneath the tree",
+    "marshmallow world",
+    "mele kalikimaka",
+    "noche de paz",
+    "stille nacht",
+    "o tannenbaum",
+    "petit papa",
+    "vive le vent",
+    "minuit chrétien",
+    "joyeux noël",
+    "joyeux noel",
+    "little town of bethlehem",
+    "joy to the world",
+    "hark the herald",
+    "hark! the herald",
+    "angels we have heard",
+    "we three kings",
+    "what child is this",
+    "god rest ye",
+    "away in a manger",
+    "we wish you a merry",
+    "it came upon a midnight",
+    "good king wenceslas",
+    "carol of the bells",
+    "12 days of christmas",
+    "twelve days of christmas",
+    "have yourself a merry",
+    "most wonderful time of the year",
+    "beginning to look a lot like",
+    "holly jolly",
+    "chestnuts roasting",
+    "roasting on an open fire",
     "yuletide",
     "kwanzaa",
     "hanukkah",
     "hannukah",
+    "chanukah",
+    "dreidel",
+    "nutcracker",
+    "sugar plum",
+    "north pole",
+    "grandma got run over",
     "first noel",
     "go tell it",
     "wonderful christmas time",
-    "santa baby",
 ];
 
-/// Whole-word "santa" (Santana must not match).
+/// Normalize curly apostrophes to ASCII `'` for reliable phrase matching.
+fn normalize_apostrophes(s: &str) -> String {
+    s.replace(['\u{2019}', '\u{2018}'], "'")
+}
+
+/// Whole-word match (e.g. "santa" must not match "Santana").
 fn has_word(text: &str, word: &str) -> bool {
     let mut from = 0;
     while let Some(pos) = text[from..].find(word) {
@@ -684,20 +755,24 @@ fn has_word(text: &str, word: &str) -> bool {
     false
 }
 
-/// Holiday music? Genre tokens first, then title/album keywords, then the
-/// word-bounded "santa".
+/// Holiday music? Genre tokens first, then title/album/artist phrases, then
+/// whole-word markers ("santa", "yule", "noël", "reindeer", "krampus").
 pub fn is_holiday(t: &crate::tags::TrackTags) -> bool {
-    let g = t.genre.to_ascii_lowercase();
+    let g = normalize_apostrophes(&t.genre.to_lowercase());
     if HOLIDAY_GENRES.iter().any(|k| g.contains(k)) {
         return true;
     }
-    let text = format!(
-        "{} {} {}",
-        t.title.to_ascii_lowercase(),
-        t.album.to_ascii_lowercase(),
-        t.album_artist.to_ascii_lowercase()
-    );
-    HOLIDAY_TEXT.iter().any(|k| text.contains(k)) || has_word(&text, "santa")
+    let text = normalize_apostrophes(&format!(
+        "{} {} {} {}",
+        t.title.to_lowercase(),
+        t.album.to_lowercase(),
+        t.album_artist.to_lowercase(),
+        t.artist.to_lowercase()
+    ));
+    HOLIDAY_TEXT.iter().any(|k| text.contains(k))
+        || ["santa", "yule", "noël", "reindeer", "krampus"]
+            .iter()
+            .any(|w| has_word(&text, w))
 }
 
 const CLASSICAL_GENRES: &[&str] = &[
