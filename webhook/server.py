@@ -329,6 +329,102 @@ def sidecar_logs_html():
     return "".join(out)
 
 
+def sidecar_strip_html():
+    """Always-visible live sidecar action strip showing status, role, and live
+    counters for AcoustID, Essentia, Proxy, MySQL, and AudioMuse-AI."""
+    now = time.time()
+    specs = [
+        ("nd-organizer-acoustid", 8097, "acoustid", "AcoustID", "Fingerprints & ReplayGain"),
+        ("nd-organizer-essentia", 8101, "essentia", "Essentia", "ML Moods & Acoustic Tags"),
+        ("nd-organizer-proxy", 4534, "proxy", "Proxy", "Filter & Weight Reorder"),
+        ("nd-organizer-mysql", 8098, "mysql", "MySQL", "Durable KV & History DB"),
+        ("audiomuse-ai-flask-app", 8000, "audiomuse", "AudioMuse-AI", "Sonic Similarity & Mixes"),
+    ]
+    cards = []
+    for cname, port, short, label, role in specs:
+        if short == "audiomuse":
+            h = _fetch_json(cname, port, "/api/health", _sidecar_status)
+            up = isinstance(h, dict) and str(h.get("status", "")).lower() == "ok"
+            state, cls = ("READY", "ok") if up else ("OFFLINE", "bad")
+            metrics = [
+                ("Status", str((h or {}).get("status", "down"))),
+                ("API", "JWT"),
+            ]
+        else:
+            st = _fetch_json(cname, port, "/status", _sidecar_status)
+            if st is None:
+                st = _fetch_json(cname, port, "/health", _sidecar_status)
+            hb_ts = services.get(short)
+            hb_age = max(0, int(now - hb_ts)) if hb_ts else None
+            up = isinstance(st, dict) or (hb_age is not None and hb_age < 120)
+            active = False
+            metrics = []
+            if isinstance(st, dict):
+                s = st.get("stats") or {}
+                if short == "acoustid":
+                    jobs = int(s.get("jobs", st.get("jobs", 0)) or 0)
+                    active = jobs > 0 or bool(st.get("inUse"))
+                    metrics = [
+                        ("Lookups", str(s.get("lookups", 0))),
+                        ("Matches", str(s.get("matches", 0))),
+                        ("RG", str(s.get("replaygains", 0))),
+                        ("Jobs", str(jobs)),
+                    ]
+                elif short == "essentia":
+                    active = bool(st.get("inUse")) or int(st.get("jobs", 0) or 0) > 0
+                    metrics = [
+                        ("Analyses", str(st.get("analyses", s.get("analyses", 0)))),
+                        ("FPs", str(st.get("fingerprints", s.get("fingerprints", 0)))),
+                        ("Cache", str(st.get("cache", st.get("cacheSize", 0)))),
+                        ("Errors", str(st.get("errors", s.get("errors", 0)))),
+                    ]
+                elif short == "proxy":
+                    active = bool(st.get("inUse"))
+                    metrics = [
+                        ("Reqs", str(st.get("requests", 0))),
+                        ("Drops", str(st.get("drops", 0))),
+                        ("Weights", str(st.get("weights", 0))),
+                        ("Mode", str(st.get("skipMode", "none"))),
+                    ]
+                elif short == "mysql":
+                    db = st.get("db") or {}
+                    last_op = str(st.get("lastOp") or "-")
+                    active = int(st.get("lastOpTs") or 0) > 0 and (now - int(st.get("lastOpTs") or 0)) < 60
+                    metrics = [
+                        ("Ops", str(st.get("ops", 0))),
+                        ("Rows", str(db.get("rows", "?")) if db else "-"),
+                        ("Size", _fmt_bytes(db.get("bytes", 0)) if db else "-"),
+                        ("Last", last_op[:14]),
+                    ]
+            elif hb_age is not None:
+                metrics = [("Signal", "%ds ago" % hb_age)]
+            if not up:
+                state, cls = "OFFLINE", "bad"
+            elif active:
+                state, cls = "ACTIVE", "run"
+            else:
+                state, cls = "READY", "ok"
+        m_html = "".join(
+            "<div class='sc-m'><span>%s</span><b>%s</b></div>" % (esc(k), esc(v))
+            for k, v in metrics
+        )
+        dot_cls = "dot-run" if cls == "run" else ("dot-ok" if cls == "ok" else "dot-bad")
+        cards.append(
+            "<button type='button' class='sc-tile %s' onclick='openSidecars()'>"
+            "<div class='sc-tile-top'><span class='sc-tile-name'><span class='sdot %s'></span>%s</span>"
+            "<span class='ig-state %s'>%s</span></div>"
+            "<div class='sc-tile-role'>%s</div>"
+            "<div class='sc-tile-metrics'>%s</div>"
+            "</button>" % (cls, dot_cls, esc(label), cls, state, esc(role), m_html)
+        )
+    return (
+        "<div class='sc-strip-wrap'><div class='sc-strip-head'>"
+        "<span>Live Sidecar Action</span>"
+        "<span class='dim'>Click any card for logs</span></div>"
+        "<div class='sidecar-strip'>%s</div></div>" % "".join(cards)
+    )
+
+
 from radios_playlists import *  # noqa: F401,F403
 
 
@@ -1693,11 +1789,28 @@ def actions_html(limit=200):
 
 
 def pipeline_html(phase, dry):
-    """Horizontal pipeline stepper: Scan -> Verify -> Group -> Plan ->
-    Preview/Apply -> Stats, highlighting where the organizer is right now."""
-    steps = [("Scan", "scan"), ("Verify", "verify"), ("Group", "group"),
-             ("Plan", "plan"), ("Preview" if dry else "Apply", "apply"), ("Stats", "stats")]
-    idx = {"scan": 0, "verify": 1, "group": 2, "plan": 3, "apply": 4, "stats": 5}.get(phase)
+    """Horizontal 8-step pipeline stepper reflecting every real organizer phase:
+    Walk -> Index -> Verify -> Group -> Move -> Enrich -> Cleanup -> Stats."""
+    steps = [
+        ("Walk", "walk"),
+        ("Index", "index"),
+        ("Verify", "verify"),
+        ("Group", "group"),
+        ("Preview" if dry else "Move", "move"),
+        ("Enrich", "enrich"),
+        ("Cleanup", "cleanup"),
+        ("Stats", "stats"),
+    ]
+    idx = {
+        "walk": 0, "scan": 0,
+        "index": 1,
+        "verify": 2,
+        "group": 3,
+        "plan": 4, "plan_move": 4, "apply": 4,
+        "enrich": 5, "plan_enrich": 5, "meta_refresh": 5,
+        "cleanup": 6,
+        "stats": 7,
+    }.get(phase)
     if idx is None:
         return ""
     out = "<div class='pipe'>"
@@ -1846,9 +1959,52 @@ def now_panel(j):
     html += "<div class='now-top'><span class='pill %s'>%s</span><span class='now-line'>%s</span> %s %s</div>" % (
         sc, state, now, batch, run)
     html += last_action_html()
+    phase_desc = {
+        "walk": "Discovering audio files across library folders.",
+        "scan": "Discovering audio files across library folders.",
+        "index": "Reading tags and building the matching index.",
+        "verify": "Fingerprinting tracks via AcoustID to confirm MusicBrainz identity before moving.",
+        "group": "Grouping verified tracks into complete albums, soundtracks, VA, and singles.",
+        "plan": "Planning folder/file renames and routing duplicates.",
+        "plan_move": "Moving albums into target schemas and updating sidecars.",
+        "apply": "Moving albums into target schemas and updating sidecars.",
+        "enrich": "Writing MBIDs, ReplayGain, artwork, lyrics, genres, moods, and NFOs.",
+        "plan_enrich": "Writing MBIDs, ReplayGain, artwork, lyrics, genres, moods, and NFOs.",
+        "meta_refresh": "Refreshing metadata, artwork, lyrics, and NFO sidecars.",
+        "cleanup": "Merging sidecar twins and removing empty no-audio folders.",
+        "stats": "Observing playback stats, syncing ratings, and updating proxy filter weights.",
+    }.get(phase, "")
+    if phase_desc:
+        html += "<div class='phase-desc'>%s</div>" % esc(phase_desc)
     html += pipeline_html(phase, dry)
     if prog:
-        html += "<div class='bar f'><i style='width:%d%%;background:linear-gradient(90deg,#0f3d24,#8ff0b5)'></i></div>" % prog[2]
+        html += "<div class='bar f'><i style='width:%d%%;background:linear-gradient(90deg,#22d3ee,#22c55e)'></i></div>" % prog[2]
+    tasks = j.get("tasks")
+    if isinstance(tasks, list) and tasks:
+        mini = []
+        for t in tasks:
+            if not isinstance(t, dict):
+                continue
+            msg = str(t.get("message") or "").strip()
+            st = str(t.get("state") or "")
+            if not msg and st != "running":
+                continue
+            first_line = msg.splitlines()[0][:110] if msg else "running..."
+            ts_s = _fmt_ts(t.get("ts"))
+            kind_s = str(t.get("kind") or "?")
+            lib_id = t.get("libraryId")
+            lib_badge = ("<span class='lib-b'>L%s</span>" % esc(lib_id)) if lib_id else ""
+            scls = "run" if st == "running" else ("ok" if st == "done" else "bad")
+            mini.append(
+                "<div class='mt-row'><span class='mt-ts'>%s</span>"
+                "<span class='tag %s'>%s</span>%s"
+                "<span class='mt-msg'>%s</span></div>"
+                % (esc(ts_s), scls, esc(kind_s), lib_badge, esc(first_line))
+            )
+            if len(mini) >= 5:
+                break
+        if mini:
+            html += "<div class='mini-tl'><div class='mini-tl-h'>Recent background tasks</div>%s</div>" % "".join(mini)
     if j.get("runId") and not j.get("rollbackOfRun"):
         html += ("<div class='rollback'>Undo this run? Set <b>rollbackRunId</b> = "
                  "<code>%s</code> in the plugin settings, then run a pass. Files, folders and "
@@ -2063,18 +2219,21 @@ def activity_entry(ts, path, body, fallback_mode):
             journal.append("%s action(s)" % len(j["actions"]))
         if journal:
             detail += "<div class='dim journal'>%s</div>" % " &middot; ".join(journal)
-        detail += "<details><summary>raw</summary><pre>%s</pre></details>" % esc(body)
+        raw_body = body if len(body) <= 4000 else body[:4000] + "\n... (truncated)"
+        detail += "<details><summary>raw</summary><pre>%s</pre></details>" % esc(raw_body)
     else:
         # Plain text / legacy report: label it with the latest known mode.
         if fallback_mode == "dryRun":
             chips.append("<span class='chip wait'>DRY RUN</span>")
         summary = entry_summary(body) or "report/log"
-        detail = "<details open><summary>report / log</summary><pre>%s</pre></details>" % esc(body)
+        raw_body = body if len(body) <= 4000 else body[:4000] + "\n... (truncated)"
+        detail = "<details open><summary>report / log</summary><pre>%s</pre></details>" % esc(raw_body)
 
+    kind_tag = "issue" if issue else ("plan" if (j and (j.get("plans") or j.get("phase") in ("plan", "plan_move", "apply"))) else ("stats" if (j and j.get("phase") == "stats") else "other"))
     cls = " class='e issue'" if issue else " class='e'"
     chips_html = ("<span class='e-chips'>%s</span>" % "".join(chips)) if chips else ""
-    html = ("<div%s><span class='ts'>%s</span> <span class='m'>POST</span> "
-            "<span class='p'>%s</span>%s") % (cls, ts, esc(path), chips_html)
+    html = ("<div%s data-kind='%s'><span class='ts'>%s</span> <span class='m'>POST</span> "
+            "<span class='p'>%s</span>%s") % (cls, kind_tag, ts, esc(path), chips_html)
     if issue:
         html += "<span class='chip issue'>%s</span>" % esc(issue)
     if summary:
@@ -2666,15 +2825,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # Sidecar checks FIRST — they're the only network calls, do them
         # before the budget is consumed by rendering other panels.
         sidecars_html = sidecar_logs_html()
+        strip_html = sidecar_strip_html()
         albums_html = actions_html()
         rows = ""
-        # Render only the most recent entries - iterating all 100k+ events on
-        # every refresh is what was stalling the dashboard. 500 is plenty for
-        # the activity feed; older events stay in the log file. entries is
-        # oldest->newest (load_log appends the tail in file order), so the
-        # newest live at the END - slicing [:500] pinned the feed to the
-        # oldest events (days stale) instead of what is happening now.
-        for ts, path, body in reversed(entries[-500:]):
+        # Render only the most recent 150 entries (with raw capped at 4KB) so
+        # the dashboard stays fast and lightweight on mobile devices.
+        for ts, path, body in reversed(entries[-150:]):
             rows += activity_entry(ts, path, body, mode)
         if not rows:
             rows = "<div class='note'>Waiting for the plugin to POST its status/reports &hellip;</div>"
@@ -2691,6 +2847,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 .replace("__BANNER__", banner)
                 .replace("__KPI__", kpi_html())
                 .replace("__NOWCARD__", now_card_html(status_j))
+                .replace("__SIDECAR_STRIP__", strip_html)
                 .replace("__ADDED__", added_html())
                 .replace("__PLAYED__", played_html())
                 .replace("__FILTERS__", filters_html())
@@ -2734,7 +2891,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 PAGE = """<!DOCTYPE html><html><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0a0e1a">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <title>nd-organizer</title>
 <link rel="icon" href="https://raw.githubusercontent.com/Lunatixz/nd-organizer/main/images/icon.png">
 <style>
@@ -2755,10 +2915,45 @@ header{position:sticky;top:0;z-index:30;background:rgba(10,14,26,.94);backdrop-f
 .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:16px}
 .kpi{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-lg);padding:14px 16px;position:relative;overflow:hidden}
 .kpi::before{content:"";position:absolute;top:0;left:0;right:0;height:2px;background:var(--grad)}
-.kpi b{display:block;font-size:22px;font-weight:700;color:#e6eaf1;letter-spacing:-.5px}
+.kpi b{display:block;font-size:22px;font-weight:700;color:#e6eaf1;letter-spacing:-.5px;font-variant-numeric:tabular-nums}
 .kpi span{display:block;margin-top:2px;font-size:11px;color:var(--text2);text-transform:uppercase;letter-spacing:.6px}
 .hero{display:grid;grid-template-columns:1fr;gap:16px;align-items:stretch;margin-bottom:16px}
-.hero .card{margin-bottom:0}
+@media (min-width:900px){.hero{grid-template-columns:1.45fr 1fr}}
+.hero .card{margin-bottom:0;height:100%}
+.hdr-ctrl{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.btn-ghost{background:var(--surface);border:1px solid var(--border2);border-radius:var(--radius);padding:6px 12px;color:var(--text);cursor:pointer;font-size:12px;font-weight:600;display:inline-flex;align-items:center;gap:6px}
+.btn-ghost:hover{background:var(--surface2);border-color:var(--accent)}
+.btn-ghost .rdot{width:7px;height:7px;border-radius:50%;background:var(--green)}
+.btn-ghost.paused .rdot{background:var(--yellow)}
+.sc-strip-wrap{margin-bottom:16px}
+.sc-strip-head{display:flex;justify-content:space-between;align-items:center;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.6px;color:var(--text2);margin:0 2px 8px}
+.sidecar-strip{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px}
+.sc-tile{text-align:left;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-lg);padding:12px 14px;color:var(--text);cursor:pointer;transition:border-color .15s,transform .12s;font:inherit;width:100%}
+.sc-tile:hover{border-color:var(--accent);transform:translateY(-1px)}
+.sc-tile.run{border-color:rgba(0,212,255,.4);box-shadow:0 0 0 1px rgba(0,212,255,.15) inset}
+.sc-tile.bad{border-color:rgba(239,68,68,.4)}
+.sc-tile-top{display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:2px}
+.sc-tile-name{font-weight:700;font-size:13px;color:#e6eaf1;display:flex;align-items:center;gap:7px}
+.sc-tile-role{font-size:11px;color:var(--text2);margin-bottom:8px}
+.sc-tile-metrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 10px;font-variant-numeric:tabular-nums}
+.sc-m{display:flex;justify-content:space-between;font-size:11px;color:var(--text2)}
+.sc-m b{color:#e6eaf1;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:74px}
+.sdot{width:8px;height:8px;border-radius:50%;flex-shrink:0}
+.sdot.dot-ok{background:var(--green)}
+.sdot.dot-run{background:var(--accent);box-shadow:0 0 0 3px rgba(0,212,255,.2);animation:pulse 1.4s infinite}
+.sdot.dot-bad{background:var(--red)}
+.phase-desc{font-size:12px;color:var(--text2);margin:2px 0 10px}
+.mini-tl{margin-top:12px;border-top:1px solid var(--border);padding-top:10px}
+.mini-tl-h{font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.6px;color:var(--text2);margin-bottom:6px}
+.mt-row{display:flex;align-items:center;gap:6px;font-size:12px;padding:3px 0;min-width:0}
+.mt-ts{color:var(--text2);font-size:11px;font-variant-numeric:tabular-nums;width:54px;flex-shrink:0}
+.mt-msg{color:var(--text);flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lib-b{background:var(--surface2);border:1px solid var(--border2);border-radius:6px;padding:1px 5px;font-size:10px;color:var(--text2);flex-shrink:0}
+.act-filter{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:10px}
+.act-filter button{background:var(--surface2);border:1px solid var(--border2);border-radius:16px;padding:4px 12px;font-size:12px;color:var(--text);cursor:pointer}
+.act-filter button.active{background:var(--blue-bg);border-color:var(--accent);color:var(--accent);font-weight:600}
+.act-filter input{flex:1;min-width:140px;background:var(--bg);border:1px solid var(--border);border-radius:16px;padding:5px 12px;font-size:12px;color:var(--text)}
+.mob-nav{display:none}
 .np-hero{display:flex;gap:14px;align-items:center}
 .np-cover{width:104px;height:104px;border-radius:10px;object-fit:cover;background:var(--surface2);flex-shrink:0}
 .np-meta{flex:1;min-width:0}
@@ -2928,72 +3123,115 @@ a:hover{text-decoration:underline}
 .footer-art{text-align:center;margin-top:24px}
 .footer-art img{width:100%;max-width:700px;height:auto;border-radius:8px}
 footer{color:var(--text2);font-size:11px;text-align:center;margin-top:12px;letter-spacing:.3px}
-/* Mobile: single column, larger tap targets, stacked layout */
-.mobile-bar{display:none}
-@media (max-width: 640px){
-  .wrap{padding:16px 12px 40px}
-  h1{font-size:18px}
+/* Mobile App UI (<= 720px): bottom tab bar + focused section view */
+@media (max-width: 720px){
+  .wrap{padding:12px 12px 92px}
+  header{padding:8px 0 6px;margin-bottom:10px}
+  h1{font-size:17px}
   .sub{font-size:11px}
-  .card{padding:14px 14px}
+  .bannerimg{display:none}
+  .card{padding:14px}
   .hnav{display:none}
-  .hero{grid-template-columns:1fr}
-  .np-cover{width:80px;height:80px}
-  details.collapse{padding:10px 12px}
+  .kpis{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+  .kpi{padding:11px 12px}
+  .kpi b{font-size:19px}
+  .hero{grid-template-columns:1fr;gap:12px}
+  .sidecar-strip{grid-template-columns:1fr}
+  .np-cover{width:76px;height:76px}
+  details.collapse{padding:12px}
   .integrations{grid-template-columns:1fr}
   .sc-stats{gap:4px 10px}
   table{display:block;overflow-x:auto;white-space:nowrap;-webkit-overflow-scrolling:touch}
   .radio-search{flex-direction:column}
-  .radio-search input,.radio-search select,.radio-search button{width:100%}
+  .radio-search input,.radio-search select,.radio-search button{width:100%;min-height:44px}
   .now-top{flex-direction:column;align-items:flex-start;gap:8px}
   .now-line{min-width:0;font-size:13px}
   .pipe{gap:2px}
   .step{font-size:10px;padding:2px 4px}
-  .step:not(:last-child)::after{width:12px;margin:0 4px}
-  .actlist,.ralist{max-height:300px}
-  button{padding:8px 14px;min-height:36px}
-  .footer-art img{max-width:100%}
-  .mobile-bar{display:flex;position:sticky;top:0;z-index:10;background:var(--bg);border-bottom:1px solid var(--border);gap:6px;padding:8px 0 10px;margin:0 -12px 12px;overflow-x:auto;white-space:nowrap;-webkit-overflow-scrolling:touch}
-  .mobile-bar a{flex-shrink:0;background:var(--surface);border:1px solid var(--border);border-radius:16px;padding:6px 12px;font-size:12px;color:var(--text);text-decoration:none}
-  .mobile-bar a:active{background:var(--surface2)}
+  .step:not(:last-child)::after{width:10px;margin:0 3px}
+  .actlist,.ralist{max-height:none}
+  button{min-height:44px}
+  .sc-tile{padding:12px}
+  .footer-art{display:none}
+  [data-mob-section]{display:none !important}
+  body.mob-tab-overview [data-mob-section="overview"],
+  body.mob-tab-sidecars [data-mob-section="sidecars"],
+  body.mob-tab-library [data-mob-section="library"],
+  body.mob-tab-tools [data-mob-section="tools"],
+  body.mob-tab-logs [data-mob-section="logs"]{display:block !important}
+  .mob-nav{display:grid;grid-template-columns:repeat(5,1fr);position:fixed;left:0;right:0;bottom:0;z-index:50;background:rgba(10,14,26,.96);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);border-top:1px solid var(--border2);padding:4px 4px calc(4px + env(safe-area-inset-bottom))}
+  .mob-nav button{background:none;border:0;color:var(--text2);font-size:10px;font-weight:600;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;min-height:48px;padding:4px 2px;cursor:pointer;border-radius:8px}
+  .mob-nav button svg{width:20px;height:20px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+  .mob-nav button.active{color:var(--accent);background:var(--blue-bg)}
 }
-</style></head><body><div class="wrap">
+</style></head><body class="mob-tab-overview"><div class="wrap">
 <header>
 <div class="hrow">
 <h1><img src="https://raw.githubusercontent.com/Lunatixz/nd-organizer/main/images/icon.png" alt="nd-organizer" style="height:24px;width:24px;border-radius:4px"><span class="grad-text">nd-organizer</span></h1>
 <span class="tag ok" style="font-size:11px;text-transform:uppercase">__MODE__</span>
-<button class="btn-grad" onclick="forceRescan()" style="padding:5px 14px;font-size:.85rem">Force Rescan</button>
-<nav class="hnav"><a href="#added">Added</a><a href="#played">Played</a><a href="#filters">Filters</a><a href="#artists">Artists</a><a href="#activity">Activity</a><a href="#health">Health</a><a href="#actions">Actions</a><a href="#backups">Backups</a><a href="#rollback">Rollback</a><a href="#sidecars">Sidecars</a></nav>
+<div class="hdr-ctrl">
+<button class="btn-grad" onclick="forceRescan()" style="padding:6px 14px;font-size:12px">Force Rescan</button>
+<button class="btn-ghost" type="button" onclick="manualRefresh()">Refresh</button>
+<button class="btn-ghost" type="button" id="autoToggle" onclick="toggleAutoRefresh()"><span class="rdot"></span><span>Live 30s</span></button>
 </div>
-<div class="sub">__COUNT__ events &middot; plugin: __PLUGIN__ &middot; checked __UPDATED__ &middot; auto-refresh 30s &middot; log: __LOG__</div>
+<nav class="hnav"><a href="#activity">Activity</a><a href="#live-sidecars">Sidecars</a><a href="#added">Library</a><a href="#health">Health</a><a href="#actions">Actions</a><a href="#backups">Backups</a><a href="#rollback">Rollback</a><a href="#reports">Logs</a></nav>
+</div>
+<div class="sub">__COUNT__ events &middot; plugin: __PLUGIN__ &middot; checked __UPDATED__ &middot; log: __LOG__</div>
 </header>
 <div class="bannerimg"><img src="https://raw.githubusercontent.com/Lunatixz/nd-organizer/main/images/banner.png" alt="nd-organizer" style="max-width:100%;height:auto;border-radius:8px;opacity:.9"></div>
-<nav class="mobile-bar" id="mobileBar"><a href="#added">Added</a><a href="#played">Played</a><a href="#filters">Filters</a><a href="#activity">Activity</a><a href="#health">Health</a><a href="#actions">Actions</a><a href="#sidecars">Sidecars</a><a href="#radio">Radio</a><a href="#playlists">Playlists</a></nav>
+<div data-mob-section="overview">
 __BANNER__
 __KPI__
 <div class="hero">
 <div id="activity">__NOW__</div>
 <div>__NOWCARD__</div>
 </div>
+<details class="collapse" open id="actions"><summary>Planned actions</summary><div class="collapse-body">__ALBUMS__</div></details>
+</div>
+<section id="live-sidecars" data-mob-section="sidecars">
+__SIDECAR_STRIP__
+<details class="collapse" open id="health"><summary>Health &amp; integrations</summary><div class="collapse-body">__INTEGRATIONS__</div></details>
+<details class="collapse" id="sidecars"><summary>Sidecars (details &amp; logs)</summary><div class="collapse-body">__SIDECARS__</div></details>
+</section>
+<div data-mob-section="library">
 <details class="collapse" open id="added"><summary>Recently added</summary><div class="collapse-body">__ADDED__</div></details>
 <div class="played-filters">
 <details class="collapse" open id="played"><summary>Recently played</summary><div class="collapse-body">__PLAYED__</div></details>
 <details class="collapse" open id="filters"><summary>Filtered out <span class="meta">by the proxy</span></summary><div class="collapse-body">__FILTERS__</div></details>
 </div>
 <details class="collapse" open id="artists"><summary>Top artists (plays vs skips)</summary><div class="collapse-body">__ARTISTS__</div></details>
-<details class="collapse" open id="health"><summary>Health &amp; integrations</summary><div class="collapse-body">__INTEGRATIONS__</div></details>
-<details class="collapse" open id="actions"><summary>Planned actions</summary><div class="collapse-body">__ALBUMS__</div></details>
+</div>
+<div data-mob-section="tools">
 <details class="collapse" open id="backups"><summary>Backups &amp; restore</summary><div class="collapse-body">__BACKUPS__</div></details>
 <details class="collapse" open id="rollback"><summary>Rollback history &amp; run IDs</summary><div class="collapse-body">__ROLLBACK__</div></details>
+<details class="collapse" id="radio"><summary>Internet radio</summary><div class="collapse-body">__RADIO__</div></details>
+<details class="collapse" id="playlists"><summary>Smart playlists</summary><div class="collapse-body">__PLAYLISTS__</div></details>
+</div>
+<div data-mob-section="logs">
 <details class="collapse" __TRAILOPEN__ id="trail"><summary>Processing trail</summary><div class="collapse-body">__TRAIL__</div></details>
 <details class="collapse" id="recent"><summary>Recently processed</summary><div class="collapse-body">__RECENT__</div></details>
 <details class="collapse" id="tasks"><summary>Task queue</summary><div class="collapse-body">__TASKS__</div></details>
-<details class="collapse" id="sidecars"><summary>Sidecars</summary><div class="collapse-body">__SIDECARS__</div></details>
-<details class="collapse" id="radio"><summary>Internet radio</summary><div class="collapse-body">__RADIO__</div></details>
-<details class="collapse" id="playlists"><summary>Smart playlists</summary><div class="collapse-body">__PLAYLISTS__</div></details>
-<details class="collapse" id="reports"><summary>Activity &amp; reports</summary><div class="collapse-body">__ROWS__</div></details>
+<details class="collapse" id="reports"><summary>Activity &amp; reports</summary><div class="collapse-body">
+<div class="act-filter">
+<button type="button" class="active" data-af="all" onclick="setActFilter('all',this)">All</button>
+<button type="button" data-af="issue" onclick="setActFilter('issue',this)">Issues</button>
+<button type="button" data-af="plan" onclick="setActFilter('plan',this)">Plans/Moves</button>
+<button type="button" data-af="stats" onclick="setActFilter('stats',this)">Stats</button>
+<input type="search" id="actSearch" placeholder="Filter activity..." oninput="applyActFilter()">
+</div>
+<div id="actRows">__ROWS__</div>
+</div></details>
+</div>
 <div class="footer-art"><img src="https://raw.githubusercontent.com/Lunatixz/nd-organizer/main/images/footer.png" alt="" style="width:100%;max-width:700px;height:auto;border-radius:8px"></div>
 <footer>nd-organizer webhook dashboard</footer>
 </div>
+<nav class="mob-nav" id="mobNav" aria-label="Dashboard sections">
+<button type="button" data-tab="overview" class="active" onclick="setMobTab('overview')"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg><span>Overview</span></button>
+<button type="button" data-tab="sidecars" onclick="setMobTab('sidecars')"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><circle cx="7" cy="7" r="1"/><circle cx="7" cy="17" r="1"/></svg><span>Sidecars</span></button>
+<button type="button" data-tab="library" onclick="setMobTab('library')"><svg viewBox="0 0 24 24"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg><span>Library</span></button>
+<button type="button" data-tab="tools" onclick="setMobTab('tools')"><svg viewBox="0 0 24 24"><path d="M12 3v3m0 12v3M3 12h3m12 0h3m-2.6-6.4-2.1 2.1M7.7 16.3l-2.1 2.1m0-12.8 2.1 2.1m8.6 8.6 2.1 2.1"/><circle cx="12" cy="12" r="3"/></svg><span>Tools</span></button>
+<button type="button" data-tab="logs" onclick="setMobTab('logs')"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg><span>Logs</span></button>
+</nav>
 <script>
 function forceRescan(){
   var btn=document.querySelector('[onclick="forceRescan()"]');
@@ -3040,9 +3278,108 @@ function restoreBackup(path){
         if (v === "0") d.open = false;
     });
 })();
-// Silent refresh: every 30s swap in the new content WITHOUT reloading the page,
-// so open/closed sections stay open and the page never flashes or jumps.
-// Pauses for 60s after any user interaction (click, scroll, type).
+// Mobile tab navigation (persisted in sessionStorage)
+var _curMobTab = 'overview';
+function setMobTab(tab){
+  _curMobTab = tab || 'overview';
+  document.body.className = 'mob-tab-' + _curMobTab;
+  document.querySelectorAll('#mobNav button').forEach(function(b){
+    b.classList.toggle('active', b.getAttribute('data-tab') === _curMobTab);
+  });
+  try { sessionStorage.setItem('ndorg.mobTab', _curMobTab); } catch (e) {}
+  if (_curMobTab === 'logs') {
+    var rp = document.getElementById('reports');
+    if (rp) rp.open = true;
+  }
+  if (_curMobTab === 'sidecars') {
+    var sc = document.getElementById('sidecars');
+    if (sc) sc.open = true;
+  }
+  window.scrollTo({top: 0, behavior: 'auto'});
+}
+function openSidecars(){
+  var d = document.getElementById('sidecars');
+  if (d) d.open = true;
+  if (window.innerWidth <= 720) {
+    setMobTab('sidecars');
+  } else if (d) {
+    d.scrollIntoView({behavior: 'smooth', block: 'start'});
+  }
+}
+(function(){
+  try {
+    var saved = sessionStorage.getItem('ndorg.mobTab');
+    if (saved) setMobTab(saved);
+  } catch (e) {}
+})();
+// Activity feed filter
+var _actFilter = 'all';
+function setActFilter(kind, btn){
+  _actFilter = kind;
+  document.querySelectorAll('.act-filter button').forEach(function(b){
+    b.classList.toggle('active', b.getAttribute('data-af') === kind);
+  });
+  applyActFilter();
+}
+function applyActFilter(){
+  var qEl = document.getElementById('actSearch');
+  var q = qEl ? qEl.value.trim().toLowerCase() : '';
+  document.querySelectorAll('#actRows > .e').forEach(function(el){
+    var k = el.getAttribute('data-kind') || 'other';
+    var okK = (_actFilter === 'all' || k === _actFilter);
+    var okQ = (!q || el.textContent.toLowerCase().indexOf(q) >= 0);
+    el.style.display = (okK && okQ) ? '' : 'none';
+  });
+}
+// Silent refresh: every 30s swap in the new content WITHOUT reloading the page.
+// Respects manual pause toggle and pauses for 60s after user interaction.
+var _userPaused = false;
+function _updateAutoBtn(){
+  var btn = document.getElementById('autoToggle');
+  if (!btn) return;
+  btn.classList.toggle('paused', _userPaused);
+  var sp = btn.querySelectorAll('span')[1];
+  if (sp) sp.textContent = _userPaused ? 'Paused' : 'Live 30s';
+}
+function toggleAutoRefresh(){
+  _userPaused = !_userPaused;
+  _updateAutoBtn();
+}
+function manualRefresh(){
+  doRefresh();
+}
+function doRefresh(){
+  var a = document.activeElement;
+  if (a && (a.tagName === "INPUT" || a.tagName === "TEXTAREA" || a.tagName === "SELECT")) return;
+  fetch(location.href, { headers: { Accept: "text/html" } })
+    .then(function (r) { return r.text(); })
+    .then(function (html) {
+      var doc = new DOMParser().parseFromString(html, "text/html");
+      var open = {};
+      document.querySelectorAll("details.collapse").forEach(function (d) {
+        var s = d.querySelector("summary");
+        if (s) open[s.textContent.trim()] = d.open;
+      });
+      var qEl = document.getElementById('actSearch');
+      var qVal = qEl ? qEl.value : '';
+      var fresh = doc.querySelector(".wrap");
+      if (!fresh) return;
+      var cur = document.querySelector(".wrap");
+      cur.innerHTML = fresh.innerHTML;
+      document.querySelectorAll("details.collapse").forEach(function (d) {
+        var s = d.querySelector("summary");
+        if (s && s.textContent.trim() in open) d.open = open[s.textContent.trim()];
+      });
+      _updateAutoBtn();
+      document.querySelectorAll('.act-filter button').forEach(function(b){
+        b.classList.toggle('active', b.getAttribute('data-af') === _actFilter);
+      });
+      var nq = document.getElementById('actSearch');
+      if (nq && qVal) nq.value = qVal;
+      applyActFilter();
+    })
+    .catch(function () {});
+}
 (function () {
     var paused = false;
     var pauseTimer = null;
@@ -3056,35 +3393,14 @@ function restoreBackup(path){
         if (scrollTimer) return;
         scrollTimer = setTimeout(function () { scrollTimer = null; pauseRefresh(); }, 200);
     }
-    // Pause on meaningful user interaction
     document.addEventListener("click", pauseRefresh);
     document.addEventListener("keydown", pauseRefresh);
     document.addEventListener("scroll", throttledScroll, {passive: true});
     document.addEventListener("focusin", pauseRefresh);
-    function refresh() {
-        if (paused) return;
-        var a = document.activeElement;
-        if (a && (a.tagName === "INPUT" || a.tagName === "TEXTAREA" || a.tagName === "SELECT")) return;
-        fetch(location.href, { headers: { Accept: "text/html" } })
-            .then(function (r) { return r.text(); })
-            .then(function (html) {
-                var doc = new DOMParser().parseFromString(html, "text/html");
-                var open = {};
-                document.querySelectorAll("details.collapse").forEach(function (d) {
-                    open[d.querySelector("summary").textContent.trim()] = d.open;
-                });
-                var fresh = doc.querySelector(".wrap");
-                if (!fresh) return;
-                var cur = document.querySelector(".wrap");
-                cur.innerHTML = fresh.innerHTML;
-                document.querySelectorAll("details.collapse").forEach(function (d) {
-                    var k = d.querySelector("summary").textContent.trim();
-                    if (k in open) d.open = open[k];
-                });
-            })
-            .catch(function () {});
-    }
-    setInterval(refresh, 30000);
+    setInterval(function () {
+        if (_userPaused || paused) return;
+        doRefresh();
+    }, 30000);
 })();
 </script>
 </body></html>"""
