@@ -737,13 +737,13 @@ pub(crate) mod wasm {
                         // Gated: ratingSyncPullFromNavidrome imports Navidrome
                         // stars into the plugin DB; off = no pull.
                         let t2 = std::time::Instant::now();
-                        let _starred = if cfg.rating_sync_pull_from_navidrome {
+                        let starred = if cfg.rating_sync_pull_from_navidrome {
                             crate::stats::host_stats::pull_navidrome_ratings(&cfg).unwrap_or(0)
                         } else {
                             0usize
                         };
                         crate::wasm::log_info(&format!(
-                            "stats timing: ratings {}ms",
+                            "stats timing: ratings {}ms (starred={starred})",
                             t2.elapsed().as_millis()
                         ));
                         // Refresh the "Top Picks" playlist from
@@ -1645,8 +1645,14 @@ pub(crate) mod wasm {
                 w.push("favorites sync needs a Navidrome user (grant one in User Access, or set scanUser)".into());
             }
         }
-        if cfg.genre_source == "lastfm" && cfg.lastfm_api_key.trim().is_empty() {
-            w.push("genreSource is lastfm but lastfmApiKey is empty".into());
+        if cfg.genre_source == "discogs" && cfg.discogs_token.trim().is_empty() {
+            w.push("genreSource is discogs but discogsToken is empty".into());
+        }
+        if cfg.genre_source == "theaudiodb" && cfg.theaudiodb_key.trim().is_empty() {
+            w.push("genreSource is theaudiodb but theAudioDbKey is empty".into());
+        }
+        if cfg.genre_source == "essentia" && cfg.essentia_url.trim().is_empty() {
+            w.push("genreSource is essentia but essentiaUrl is empty".into());
         }
         if cfg.use_lidarr_naming_schema
             && (cfg.lidarr_url.trim().is_empty() || cfg.lidarr_api_key.trim().is_empty())

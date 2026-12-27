@@ -850,26 +850,27 @@ database stays lean without ever losing a run you can still roll back.
 ## Webhook dashboard
 
 The `webhook` sidecar renders a self-refreshing dashboard at
-`http://<host>:8099/` with collapsible sections:
+`http://<host>:8099/` with a responsive desktop layout, a fixed 5-tab mobile
+bottom navigation bar, header Refresh/Pause controls, and collapsible sections:
 
 - **Integrations** — the plugin's own health checks (AcoustID, Lidarr,
   AudioMuse-AI, MusicBrainz, Last.fm) with an alert banner when any need
   attention; the plugin re-checks at most once per minute (rate-limited).
-- **Services** — independent liveness of every Docker sidecar (acoustid,
-  essentia, proxy, mysql) via **heartbeats**. Each sidecar POSTs to the webhook
-  every 60s when `WEBHOOK_URL` is set:
+- **Sidecar health strip** — always-visible live liveness and `/status`
+  telemetry for every Docker sidecar (`acoustid`, `essentia`, `proxy`, `mysql`)
+  via **heartbeats**. Each sidecar POSTs to the webhook every 60s when
+  `WEBHOOK_URL` is set:
   ```yaml
   environment:
     - WEBHOOK_URL=http://nd-organizer-webhook:8099
   ```
   Green `UP` < 2 min; older signals are hidden until they refresh. Integration cards show red `STALE` after 15 min.
-- **Status** — running/scanning/idle, per-library counts, **album plans**
-  (kind badge, target folder, every `old → new` file move, dupes/fillers), and
-  the **rollback callout** with the run ID.
+- **8-step pipeline stepper & Status** — live `Walk -> Index -> Verify -> Group -> Move -> Enrich -> Cleanup -> Stats` progress with phase description, a 5-task mini-timeline, per-library counts, **album plans** (kind badge, target folder, every `old → new` file move, dupes/fillers), and the **rollback callout** with the run ID.
 - **Task queue** — recent task executions (scan chunks, plan batches, favsync,
   stats) with RUNNING/DONE/FAILED states.
-- **Activity** — raw status/report posts; rows with failing integrations or
-  warnings get an ISSUES/WARNINGS chip.
+- **Activity** — filterable status/report posts (`All` / `Issues` / `Plans` /
+  `Stats`) plus live text search; rows with failing integrations or warnings
+  get an ISSUES/WARNINGS chip.
 
 The plugin also posts a **stats heartbeat** every stats poll (30 min) so the
 dashboard stays fresh between runs.

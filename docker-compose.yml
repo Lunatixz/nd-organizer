@@ -165,6 +165,7 @@ services:
     volumes:
       - essentia_models:/root/essentia_models   # persistent ML models (~20MB)
       - /path/to/music:/music:ro
+      - /path/to/unsorted:/unsorted:ro
     networks:
       - stack_network
 
@@ -261,6 +262,8 @@ services:
       - NAVIDROME_URL=http://navidrome:4533
       - WEBHOOK_URL=http://nd-organizer-webhook:8099   # heartbeat -> dashboard
       # - FILTER_KEYWORDS=intro,outro,interlude
+      # Persist pushed filter rules across container recreates:
+      # - FILTER_CACHE_PATH=/data/nd-proxy-filters.json
     networks:
       - stack_network
 

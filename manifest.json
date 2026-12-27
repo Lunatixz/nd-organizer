@@ -733,6 +733,10 @@
               "title": "Discogs"
             },
             {
+              "const": "theaudiodb",
+              "title": "TheAudioDB"
+            },
+            {
               "const": "essentia",
               "title": "Essentia (ML audio analysis)"
             },

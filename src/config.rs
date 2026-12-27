@@ -650,7 +650,7 @@ const CONFIG_KEYS: &[&str] = &[
     "skipThresholdPercent", "keywordFilterEnabled", "skipContentMode",
         "skipHeavyRatio", "filterUrl", "filterSuggested", "filterPlaylists",
         "filterLive", "filterAlbums", "filterSearch", "filterHolidayClassical",
-        "keywordFilterEnabled", "starTallyEnabled", "starHalfPlayPercent",
+        "starTallyEnabled", "starHalfPlayPercent",
     "starFullPlayPercent", "starIgnorePercent", "starMinSamples",
     "lovedThresholdStars", "lovedBaseStars", "playsPerStarStep",
     "baseRatingCeiling", "lastfmScrobble", "listenbrainzScrobble",
