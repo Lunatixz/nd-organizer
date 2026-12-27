@@ -199,15 +199,22 @@ def _sidecar_card(name, status, logs):
                 s.get("lookups", 0), s.get("matches", 0), s.get("errors", 0),
                 _fmt_ts(s.get("lastMatch")), _uptime(status.get("uptime")))
         elif "requests" in status:  # proxy
+            hm_mode = status.get("holidayMixMode", "off")
+            hm_label = "active" if status.get("holidayMixActive") else hm_mode
             stats = ("<div class='sc-stats'><span>requests <b>%s</b></span>"
                      "<span>last <b>%s</b></span><span>skip-heavy <b>%s</b></span>"
                      "<span>weights <b>%s</b></span><span>keywords <b>%s</b></span>"
-                     "<span>kw filter <b>%s</b></span><span>limit <b>%s</b></span></div>") % (
+                     "<span>kw filter <b>%s</b></span><span>limit <b>%s</b></span>"
+                     "<span>holiday mix <b>%s</b></span><span>holiday pool <b>%s</b></span>"
+                     "<span>injected <b>%s</b></span></div>") % (
                 status.get("requests", 0), _fmt_ts(status.get("lastRequest")),
                 status.get("excluded", 0), status.get("weights", 0),
                 len(status.get("keywords") or []),
                 "on" if status.get("keywordFilter") else "off",
-                esc(status.get("skipMode", "none")))
+                esc(status.get("skipMode", "none")),
+                esc(hm_label),
+                status.get("holidayPoolSize", 0),
+                status.get("holidayInjected", 0))
         elif "analyses" in status:  # essentia
             st = status.get("stats") or {}
             stats = ("<div class='sc-stats'><span>analyses <b>%s</b></span>"
@@ -383,11 +390,14 @@ def sidecar_strip_html():
                     ]
                 elif short == "proxy":
                     active = bool(st.get("inUse"))
+                    hm_inj = int(st.get("holidayInjected") or 0)
+                    hm_str = ("on (%d)" % hm_inj) if st.get("holidayMixActive") else str(st.get("holidayMixMode", "off"))
                     metrics = [
                         ("Reqs", str(st.get("requests", 0))),
                         ("Drops", str(st.get("drops", 0))),
                         ("Weights", str(st.get("weights", 0))),
                         ("Mode", str(st.get("skipMode", "none"))),
+                        ("Holiday", hm_str),
                     ]
                 elif short == "mysql":
                     db = st.get("db") or {}

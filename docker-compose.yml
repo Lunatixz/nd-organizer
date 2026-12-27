@@ -263,7 +263,9 @@ services:
       - WEBHOOK_URL=http://nd-organizer-webhook:8099   # heartbeat -> dashboard
       # - FILTER_KEYWORDS=intro,outro,interlude
       # Persist pushed filter rules across container recreates:
-      # - FILTER_CACHE_PATH=/data/nd-proxy-filters.json
+      - FILTER_CACHE_PATH=/data/nd-proxy-filters.json
+    volumes:
+      - proxy_data:/data
     networks:
       - stack_network
 
@@ -314,6 +316,7 @@ services:
 volumes:
   mariadb_data:
   essentia_models:
+  proxy_data:
   # audiomuse-postgres-data:   # uncomment with AudioMuse-AI services
   # audiomuse-temp-flask:
   # audiomuse-temp-worker:
