@@ -9,9 +9,11 @@ param(
     [Parameter(Mandatory)][string]$LocalFile,
     [Parameter(Mandatory)][string]$RemotePath,
     [string]$PortainerUrl = "http://192.168.0.21:9000",
-    [string]$ApiKey = "ptr_myMlvL+coFnGCxfEj7tqAa6C/E9i+mVVxsWVZp8w6k0=",
+    [string]$ApiKey = $env:PORTAINER_API_KEY,
     [string]$EndpointId = "13"
 )
+
+if (-not $ApiKey) { throw "Set -ApiKey or PORTAINER_API_KEY env var" }
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot

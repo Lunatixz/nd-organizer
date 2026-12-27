@@ -68,7 +68,7 @@ def radio_html():
             "<div id='radioResults'></div>")
     # --- Inline JavaScript ---
     out += ("<script>"
-            "function esc(s){return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;')}"
+            "function esc(s){return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;').replace(/'/g,'&#39;')}"
             "function jq(s){return JSON.stringify(s).replace(/&/g,'&amp;').replace(/\"/g,'&quot;')}"
             "function radioSearch(e){"
             "  e.preventDefault();"
@@ -216,9 +216,15 @@ def save_playlist(name, comment, nsp_body):
 
 def delete_playlist(filename):
     """Delete a .nsp file. Returns (ok, error, playlist_name)."""
-    if not filename.endswith(".nsp"):
-        return False, "must be a .nsp file", ""
-    path = os.path.join(playlist_dir(), filename)
+    if (not isinstance(filename, str) or not filename or not filename.endswith(".nsp")
+            or "/" in filename or "\\" in filename or "\x00" in filename or ".." in filename
+            or os.path.basename(filename) != filename):
+        return False, "must be a valid .nsp filename", ""
+    d = playlist_dir()
+    base = os.path.realpath(d)
+    path = os.path.realpath(os.path.join(d, filename))
+    if not path.startswith(base + os.sep):
+        return False, "invalid playlist path", ""
     name = filename[:-4]
     try:
         with open(path, "r", encoding="utf-8") as fh:
@@ -241,9 +247,9 @@ def playlist_html():
     for p in pl[:30]:
         nm = esc(p.get("name", "?"))
         cm = esc(p.get("comment", "")[:40])
-        fn = esc(p.get("file", ""))
+        fn_json = json.dumps(p.get("file", "")).replace("&", "&amp;").replace('"', "&quot;")
         rows += ("<div class='fh'><b>%s</b> <span class='dim'>%s</span>"
-                 "<button class='radio-rm' onclick=\"playlistDelete('%s')\">Remove</button></div>") % (nm, cm, fn)
+                 "<button class='radio-rm' onclick=\"playlistDelete(%s)\">Remove</button></div>") % (nm, cm, fn_json)
     out += "<div class='sc-stats'><span>playlists <b>%d</b></span></div>" % len(pl)
     out += "<div class='np-head'>Saved Playlists</div><div id='playlist-list'>"
     if rows:
@@ -300,7 +306,7 @@ def playlist_html():
             "    var h='';"
             "    pls.forEach(function(p){"
             "      h+='<div class=\"fh\"><b>'+esc(p.name||'')+'</b> <span class=\"dim\">'+esc((p.comment||'').substring(0,40))+'</span>"
-            "      <button class=\"radio-rm\" onclick=\"playlistDelete(\\''+esc(p.file||'')+'\\')\">Remove</button></div>';"
+            "      <button class=\"radio-rm\" onclick=\"playlistDelete('+jq(p.file||'')+')\">Remove</button></div>';"
             "    });"
             "    el.innerHTML=h;"
             "  }).catch(function(){});"

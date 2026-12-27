@@ -32,6 +32,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sys
 import time
 import urllib.parse
@@ -130,6 +131,8 @@ def connect(db):
     # Create database once per target instead of on every KV operation
     if database and target_key not in _INITIALIZED_TARGETS:
         try:
+            if not re.fullmatch(r"[A-Za-z0-9_$-]{1,64}", database):
+                raise ValueError("invalid database name")
             safe_db = database.replace("`", "``")
             tmp = pymysql.connect(host=host, port=port, user=user, password=password,
                                   autocommit=True, connect_timeout=5)
@@ -546,6 +549,9 @@ class Handler(BaseHTTPRequestHandler):
         global OPS, READS, WRITES, ERRORS, LAST_OP, LAST_OP_TS, _LAST_DB
         self._t0 = time.time()
         length = int(self.headers.get("Content-Length", 0))
+        if length < 0 or length > 64 * 1024 * 1024:
+            self._send(413, {"ok": False, "error": "request too large"})
+            return
         body = json.loads(self.rfile.read(length).decode("utf-8", "replace")) if length else {}
         op = body.get("op")
         db = body.get("db") or {}

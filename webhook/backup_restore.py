@@ -42,7 +42,8 @@ _RESTORE_STATE = {"running": False, "done": "", "warned": ""}
 def valid_restore_path(p):
     """UI trigger sanity: absolute path to a .zip, no traversal. run_restore
     still validates the zip is actually an nd-organizer backup."""
-    return p.startswith("/") and p.endswith(".zip") and ".." not in p
+    return (isinstance(p, str) and p.startswith("/") and p.endswith(".zip")
+            and ".." not in p and "\x00" not in p)
 
 
 def _config_json():

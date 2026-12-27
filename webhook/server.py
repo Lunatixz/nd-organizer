@@ -14,6 +14,7 @@
 import base64
 import http.server
 import hashlib
+import hmac
 import io
 import json
 import logging
@@ -43,6 +44,8 @@ STARTED = time.time()
 # Cap how many status events we keep in memory (oldest dropped). Older events
 # stay in webhook.log; the dashboard shows the most recent MAX_ENTRIES.
 MAX_ENTRIES = 2000
+MAX_BODY_BYTES = 16 * 1024 * 1024
+WEBHOOK_TOKEN = os.environ.get("WEBHOOK_TOKEN", "").strip()
 PLAYLIST_DIR = os.environ.get("PLAYLIST_DIR", "/data/playlists")
 RADIO_DB_PATH = os.environ.get("NAVIDROME_DB", "/data/navidrome.db")
 RADIO_BROWSER_API = os.environ.get("RADIO_BROWSER_API", "https://de1.api.radio-browser.info/json")
@@ -2243,9 +2246,25 @@ def activity_entry(ts, path, body, fallback_mode):
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
+    def _send_sec_headers(self):
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+
+    def _authorized(self):
+        if not WEBHOOK_TOKEN:
+            return True
+        tok = self.headers.get("X-Token", "").strip()
+        if not tok:
+            auth = self.headers.get("Authorization", "").strip()
+            if auth.lower().startswith("bearer "):
+                tok = auth[7:].strip()
+        return bool(tok) and hmac.compare_digest(tok, WEBHOOK_TOKEN)
+
     def _send(self, code, data):
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
+        self._send_sec_headers()
         body = json.dumps(data).encode()
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -2256,11 +2275,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
             n = int(self.headers.get("Content-Length", 0))
         except ValueError:
             n = 0
+        if n < 0 or n > MAX_BODY_BYTES:
+            return None
         return self.rfile.read(n).decode("utf-8", "replace") if n > 0 else ""
 
     def do_POST(self):
         self._t0 = time.time()
+        if not self._authorized():
+            self._send(401, {"ok": False, "error": "unauthorized"})
+            return
         body = self._read_body()
+        if body is None:
+            self._send(413, {"ok": False, "error": "request too large"})
+            return
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         # Automatic backups ride along on plugin status posts (cheap checks;
         # the backup itself runs in a background thread). The UI restore
@@ -2487,8 +2514,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                  'confirm must be exactly "RESTORE" (this replaces all KV data)'})
                 return
             zip_path = str(req.get("path") or "").strip()
-            if not zip_path:
-                self._send(400, {"ok": False, "error": "path to a backup zip is required"})
+            if not zip_path or not valid_restore_path(zip_path):
+                self._send(400, {"ok": False, "error": "invalid backup zip path (need an absolute .zip path without ..)"})
                 return
             try:
                 info = run_restore(zip_path)
@@ -2868,6 +2895,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         data = page.encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
+        self._send_sec_headers()
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self._wfile_write(data)

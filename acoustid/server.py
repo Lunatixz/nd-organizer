@@ -300,11 +300,27 @@ def _load_jobs_from_disk():
             log.warning("failed to load job %s: %s", fname, e)
 
 
+MAX_BODY_BYTES = 16 * 1024 * 1024
+
+
+def _validate_audio_path(path):
+    """Reject empty, relative, NUL-containing, or non-file paths before subprocess calls."""
+    if not isinstance(path, str) or not path.startswith("/") or "\x00" in path:
+        return None
+    real = os.path.realpath(path)
+    if not os.path.isfile(real):
+        return None
+    return real
+
+
 def fpcalc(path):
+    real = _validate_audio_path(path)
+    if real is None:
+        return None, "invalid audio path"
     t0 = time.time()
     try:
         out = subprocess.run(
-            ["fpcalc", "-json", "-length", str(FPCALC_LENGTH), path],
+            ["fpcalc", "-json", "-length", str(FPCALC_LENGTH), real],
             capture_output=True,
             text=True,
             timeout=600,
@@ -387,10 +403,13 @@ def replaygain(path):
     true peak (linear). The plugin derives ReplayGain gain from its configurable
     reference (`gain = reference - integrated`). Returns ({"integrated", "peak"}, err).
     """
+    real = _validate_audio_path(path)
+    if real is None:
+        return None, "invalid audio path"
     t0 = time.time()
     try:
         out = subprocess.run(
-            ["ffmpeg", "-nostats", "-vn", "-sn", "-dn", "-i", path, "-filter:a", "ebur128=peak=sample", "-f", "null", "-"],
+            ["ffmpeg", "-nostats", "-vn", "-sn", "-dn", "-protocol_whitelist", "file", "-i", real, "-filter:a", "ebur128=peak=sample", "-f", "null", "-"],
             capture_output=True,
             text=True,
             timeout=900,
@@ -573,6 +592,8 @@ class Handler(BaseHTTPRequestHandler):
         self._t0 = time.time()
         try:
             n = int(self.headers.get("Content-Length", 0))
+            if n < 0 or n > MAX_BODY_BYTES:
+                return self._send(413, {"error": "request too large"})
             raw = self.rfile.read(n) if n > 0 else b"{}"
             req = json.loads(raw or b"{}")
         except Exception as e:

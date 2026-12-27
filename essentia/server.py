@@ -1207,8 +1207,11 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
     def _read_body(self):
-        n = int(self.headers.get("Content-Length", 0))
-        if n > MAX_POST_BODY:
+        try:
+            n = int(self.headers.get("Content-Length", 0))
+        except ValueError:
+            n = -1
+        if n < 0 or n > MAX_POST_BODY:
             return None, "request too large"
         raw = self.rfile.read(n) if n > 0 else b"{}"
         return json.loads(raw or "{}"), None

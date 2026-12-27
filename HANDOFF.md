@@ -63,7 +63,7 @@ Probe rounds + today's run (`fm_oauth_test.py` in Temp) establish:
 ## Key environment cheat-sheet
 - Navidrome `http://192.168.0.21:4533` — login Kgraer / `Kmpfni58511G!` → `x-nd-authorization: Bearer`; plugin `GET/PUT /api/plugin/nd-organizer` (config is a JSON string).
 - Subsonic: `u=Kgraer&t=md5(pw+salt)&s=salt&v=1.16.1&c=probe&f=json`; `/rest/startScan`, `/rest/getScanStatus` (one-shot helper: `scan_check.ps1` in Temp).
-- Portainer `http://192.168.0.21:9000/api`, header `X-Api-Key: ptr_myMlvL+coFnGCxfEj7tqAa6C/E9i+mVVxsWVZp8w6k0=`; container `audiomuse-navidrome-navidrome-1`; sidecars `nd-organizer-{webhook,essentia,acoustid,mysql,mariadb,proxy}`; exec pattern: `POST /endpoints/13/docker/containers/{cid}/exec {Tty:true,Cmd:["/bin/sh","-c","echo <b64>|base64 -d|sh"]}` → `POST .../exec/{id}/start` (strip ANSI; char-code output = decode per-line ints).
+- Portainer `http://192.168.0.21:9000/api`, header `X-Api-Key: ptr_<REDACTED>`; container `audiomuse-navidrome-navidrome-1`; sidecars `nd-organizer-{webhook,essentia,acoustid,mysql,mariadb,proxy}`; exec pattern: `POST /endpoints/13/docker/containers/{cid}/exec {Tty:true,Cmd:["/bin/sh","-c","echo <b64>|base64 -d|sh"]}` → `POST .../exec/{id}/start` (strip ANSI; char-code output = decode per-line ints).
 - KV: `POST http://192.168.0.21:8098/kv {op:"get"|"list",…}` → `$r.result.value` / `.keys` (base64).
 - Helper scripts: `C:\Users\kgrae\AppData\Local\Temp\opencode\` — `db_fts_rebuild.ps1`, `kv_get.ps1`, `scan_check.ps1`, `fm_oauth_test.py`, `push_sidecar.py`, `verify_libre_keys.ps1`.
 - Deploy hygiene: plugin reload **auto-disables** (re-enable after) and **clears the task queue** — deploy between cycles; pipeline self-heals by re-grouping.

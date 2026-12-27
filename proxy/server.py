@@ -390,6 +390,9 @@ def _load_cached_filters():
         log.warning("could not reload cached filters: %s", e)
 
 
+MAX_BODY_BYTES = 16 * 1024 * 1024
+
+
 class Handler(BaseHTTPRequestHandler):
     def _wfile_write(self, data):
         """Write a response body, swallowing broken-pipe/reset errors - a client
@@ -494,6 +497,11 @@ class Handler(BaseHTTPRequestHandler):
         if method in ("POST", "PUT", "PATCH"):
             try:
                 length = int(self.headers.get("Content-Length", 0))
+                if length < 0 or length > MAX_BODY_BYTES:
+                    self.send_response(413)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 body = self.rfile.read(length) if length > 0 else b""
             except Exception:
                 body = b""
@@ -585,6 +593,11 @@ class Handler(BaseHTTPRequestHandler):
     def _publish_filters(self):
         try:
             length = int(self.headers.get("Content-Length", 0))
+            if length < 0 or length > MAX_BODY_BYTES:
+                self.send_response(413)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             raw = self.rfile.read(length) if length else b"{}"
             body = json.loads(raw.decode("utf-8", "replace"))
             _apply_filter_payload(body)
