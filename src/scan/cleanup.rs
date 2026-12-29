@@ -17,32 +17,12 @@ pub fn cleanup_step(cfg: &Config, library_id: i32) -> Result<usize, String> {
     // root; persists between chunks so a slow library is fully covered —
     // the old up-front 12s collect silently truncated mid-alphabet and
     // reported the partial walk as a complete pass.
-    let had_stack = crate::store::kv()
-        .get(&stack_key)
-        .ok()
-        .flatten()
-        .is_some();
     let mut stack: Vec<(String, bool)> = crate::store::kv()
         .get(&stack_key)
         .ok()
         .flatten()
         .and_then(|v| serde_json::from_slice(&v).ok())
         .unwrap_or_else(|| vec![(String::new(), false)]);
-
-    // Re-arm BEFORE the walk when resuming a persisted mid-walk stack:
-    // cleanup tasks have been dying to the 30s host deadline (KV/webhook
-    // contention under a busy verify/stats queue), and a death before the
-    // tail enqueue silently killed the whole chain — the stash never got
-    // released and plan_move never ran for the rest of the run. With the
-    // successor already queued, a mid-walk death self-heals on the next
-    // attempt. Fresh walks (no persisted stack) don't pre-arm: only the
-    // done branch releases, and a done cycle's stray successor does one
-    // harmless extra sweep before ending the chain.
-    if had_stack {
-        if let Err(e) = crate::wasm::enqueue_cleanup_task(library_id) {
-            crate::wasm::log_warn(&format!("cleanup: successor re-arm failed: {e}"));
-        }
-    }
 
     let mut deleted: usize = crate::store::kv()
         .get(&deleted_key)
@@ -153,15 +133,13 @@ pub fn cleanup_step(cfg: &Config, library_id: i32) -> Result<usize, String> {
             crate::store::kv().set(&stack_key, serde_json::to_vec(&stack).unwrap_or_default());
         let _ = crate::store::kv().set(&deleted_key, deleted.to_string().into_bytes());
         let _ = crate::store::kv().set(&merged_key, merged.to_string().into_bytes());
-        if !had_stack {
-            // Fresh-walk chunk: this tail enqueue is the only re-arm.
-            // Resumes already armed their successor before the walk — a
-            // second enqueue here would multiply cleanup tasks every chunk.
-            // (Also replaces the old `?`, which swallowed the progress log
-            // below whenever the enqueue failed.)
-            if let Err(e) = crate::wasm::enqueue_cleanup_task(library_id) {
-                crate::wasm::log_warn(&format!("cleanup: successor enqueue failed: {e}"));
-            }
+        // Enqueue the next chunk only when work actually remains (!done).
+        // Pre-arming before the walk caused an infinite loop whenever a
+        // multi-chunk library (>15s walk) finished on chunk >= 2 and left a
+        // stray successor behind; mid-walk deaths are healed by init/watchdog
+        // seeing `cleanup.stack.{id}` in KV.
+        if let Err(e) = crate::wasm::enqueue_cleanup_task(library_id) {
+            crate::wasm::log_warn(&format!("cleanup: successor enqueue failed: {e}"));
         }
         crate::wasm::log_info(&format!(
             "cleanup: {} merged, {} deleted so far, {} dirs remaining",
