@@ -691,6 +691,53 @@ pub mod host_stats {
             .collect()
     }
 
+    fn load_prefix_map(prefix: &str) -> std::collections::HashMap<String, String> {
+        let Ok(keys) = crate::store::kv().list(prefix) else {
+            return std::collections::HashMap::new();
+        };
+        if keys.is_empty() {
+            return std::collections::HashMap::new();
+        }
+        let Ok(vals) = crate::store::kv().get_many(keys) else {
+            return std::collections::HashMap::new();
+        };
+        vals.into_iter()
+            .map(|(k, v)| (k, String::from_utf8_lossy(&v).into_owned()))
+            .collect()
+    }
+
+    fn album_rating_from_tallies(
+        tallies: &[StarTally],
+        album_dir: &str,
+        external: Option<f64>,
+    ) -> Option<f64> {
+        if let Some(r) = external {
+            if r > 0.0 {
+                return Some(r.clamp(0.0, 5.0));
+            }
+        }
+        let mut sum = 0.0f64;
+        let mut n = 0usize;
+        for t in tallies {
+            if t.full + t.half + t.skips <= 0 {
+                continue;
+            }
+            let dir = std::path::Path::new(&t.path)
+                .parent()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if dir.eq_ignore_ascii_case(album_dir) {
+                sum += star_rating(t);
+                n += 1;
+            }
+        }
+        if n == 0 {
+            None
+        } else {
+            Some((sum / n as f64).clamp(0.0, 5.0))
+        }
+    }
+
     pub fn publish_star_ratings(cfg: &Config) -> Result<usize, String> {
         use crate::config::Mode;
         if !cfg.star_tally_enabled || cfg.mode != Mode::Apply {
@@ -700,13 +747,20 @@ pub mod host_stats {
         if user.is_empty() {
             return Ok(0);
         }
+        let overall_start = std::time::Instant::now();
+        let overall_budget = std::time::Duration::from_secs(14);
         let mut published = 0usize;
         let mut loved_ops = 0usize;
         let stats_start = std::time::Instant::now();
-        let stats_budget = std::time::Duration::from_secs(6);
+        let stats_budget = std::time::Duration::from_secs(5);
         let all_tallies = load_all_tallies();
+        let star_pub_map = load_prefix_map("star.pub.");
+        let mut rating_pub_map = load_prefix_map("rating.pub.");
         for mut t in all_tallies.clone() {
-            if published >= 10 || stats_start.elapsed() >= stats_budget {
+            if published >= 10
+                || stats_start.elapsed() >= stats_budget
+                || overall_start.elapsed() >= overall_budget
+            {
                 break; // cap per pass; the rest publish on later passes
             }
                 if t.id.is_empty() || t.path.is_empty() {
@@ -723,10 +777,9 @@ pub mod host_stats {
                 // loved/unstar step below still runs.
                 if stars > 0.0 {
                     let int_rating = stars.round() as u8;
-                    let already_pub = matches!(
-                        crate::store::kv().get(&pub_key),
-                        Ok(Some(prev)) if String::from_utf8_lossy(&prev) == int_rating.to_string()
-                    );
+                    let already_pub = star_pub_map
+                        .get(&pub_key)
+                        .is_some_and(|prev| prev == &int_rating.to_string());
                     if !already_pub {
                         let uri = format!("setRating?id={}&rating={}&u={user}", t.id, int_rating);
                         match host::subsonicapi::call(&uri) {
@@ -774,9 +827,12 @@ pub mod host_stats {
             let mut lidarr_album_ops = 0usize;
             let mut lidarr_track_ops = 0usize;
             let lidarr_start = std::time::Instant::now();
-            let lidarr_budget = std::time::Duration::from_secs(5);
+            let lidarr_budget = std::time::Duration::from_secs(4);
             for t in &all_tallies {
-                if lidarr_track_ops >= 50 || lidarr_start.elapsed() >= lidarr_budget {
+                if lidarr_track_ops >= 50
+                    || lidarr_start.elapsed() >= lidarr_budget
+                    || overall_start.elapsed() >= overall_budget
+                {
                     break;
                 }
                     if t.id.is_empty() || t.path.is_empty() {
@@ -805,13 +861,14 @@ pub mod host_stats {
                                 "rating.pub.lt.{:016x}",
                                 crate::state::fnv1a64(&format!("{}|{}", t.artist, t.title))
                             );
-                            if !rating_already_pushed(&rk, stars) {
+                            if rating_pub_map.get(&rk).is_none_or(|p| p != &stars.to_string()) {
                                 match crate::lidarr::host_lidarr::set_track_rating(
                                     cfg, &album_name, &t.artist, &t.title, stars,
                                 ) {
                                     Ok(Some(_)) => {
                                         lidarr_track_ops += 1;
                                         rating_mark_pushed(&rk, stars);
+                                        rating_pub_map.insert(rk, stars.to_string());
                                     }
                                     Ok(None) => {} // track not in Lidarr
                                     Err(e) => crate::wasm::log_warn(&format!(
@@ -841,12 +898,12 @@ pub mod host_stats {
                             } else {
                                 None
                             };
-                            if let Some(album_stars) = album_rating_for(&album_dir, nfo_rating) {
+                            if let Some(album_stars) = album_rating_from_tallies(&all_tallies, &album_dir, nfo_rating) {
                                 let rk = format!(
                                     "rating.pub.la.{:016x}",
                                     crate::state::fnv1a64(&format!("{}|{}", album_dir, t.artist))
                                 );
-                                if !rating_already_pushed(&rk, album_stars) {
+                                if rating_pub_map.get(&rk).is_none_or(|p| p != &album_stars.to_string()) {
                                     if let Some(album) = crate::lidarr::host_lidarr::find_album(
                                         cfg, &album_name, &t.artist,
                                     ) {
@@ -856,6 +913,7 @@ pub mod host_stats {
                                             Ok(()) => {
                                                 lidarr_album_ops += 1;
                                                 rating_mark_pushed(&rk, album_stars);
+                                                rating_pub_map.insert(rk, album_stars.to_string());
                                             }
                                             Err(e) => crate::wasm::log_warn(&format!(
                                                 "Lidarr album setRating {} - {}: {e}",
@@ -881,9 +939,12 @@ pub mod host_stats {
             let mut lb_ops = 0usize;
             let mut artist_ratings: std::collections::HashMap<String, Vec<f64>> = std::collections::HashMap::new();
             let lb_start = std::time::Instant::now();
-            let lb_budget = std::time::Duration::from_secs(5);
+            let lb_budget = std::time::Duration::from_secs(4);
             for t in &all_tallies {
-                if lb_ops >= 50 || lb_start.elapsed() >= lb_budget {
+                if lb_ops >= 50
+                    || lb_start.elapsed() >= lb_budget
+                    || overall_start.elapsed() >= overall_budget
+                {
                     break;
                 }
                     if t.id.is_empty() || t.path.is_empty() {
@@ -905,7 +966,7 @@ pub mod host_stats {
                             if let Some(rec_mbid) = tag.get_string(&ItemKey::MusicBrainzRecordingId) {
                                 if !rec_mbid.is_empty() {
                                     let rk = format!("rating.pub.lb.t.{rec_mbid}");
-                                    if !rating_already_pushed(&rk, stars)
+                                    if rating_pub_map.get(&rk).is_none_or(|p| p != &stars.to_string())
                                         && crate::favorites::host_favorites::listenbrainz_rate_track(
                                             cfg,
                                             rec_mbid,
@@ -913,6 +974,7 @@ pub mod host_stats {
                                         )
                                     {
                                         rating_mark_pushed(&rk, stars);
+                                        rating_pub_map.insert(rk, stars.to_string());
                                         lb_ops += 1;
                                     }
                                 }
@@ -922,7 +984,7 @@ pub mod host_stats {
                             if let Some(rel_mbid) = tag.get_string(&ItemKey::MusicBrainzReleaseId) {
                                 if let Some(rg_mbid) = crate::musicbrainz::release_group_for_release(rel_mbid) {
                                     let rk = format!("rating.pub.lb.a.{rg_mbid}");
-                                    if !rating_already_pushed(&rk, stars)
+                                    if rating_pub_map.get(&rk).is_none_or(|p| p != &stars.to_string())
                                         && crate::favorites::host_favorites::listenbrainz_rate_album(
                                             cfg,
                                             &rg_mbid,
@@ -930,6 +992,7 @@ pub mod host_stats {
                                         )
                                     {
                                         rating_mark_pushed(&rk, stars);
+                                        rating_pub_map.insert(rk, stars.to_string());
                                         lb_ops += 1;
                                     }
                                 }
@@ -952,7 +1015,7 @@ pub mod host_stats {
                     let avg = ratings.iter().sum::<f64>() / ratings.len() as f64;
                     let avg_rounded = (avg * 2.0).round() / 2.0; // half-star steps
                     let rk = format!("rating.pub.lb.r.{mbid}");
-                    if !rating_already_pushed(&rk, avg_rounded)
+                    if rating_pub_map.get(&rk).is_none_or(|p| p != &avg_rounded.to_string())
                         && crate::favorites::host_favorites::listenbrainz_rate_artist(
                             cfg,
                             mbid,
@@ -960,6 +1023,7 @@ pub mod host_stats {
                         )
                     {
                         rating_mark_pushed(&rk, avg_rounded);
+                        rating_pub_map.insert(rk, avg_rounded.to_string());
                         lb_ops += 1;
                     }
                 }
