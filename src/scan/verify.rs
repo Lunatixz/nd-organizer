@@ -399,6 +399,32 @@ pub(super) fn _process_verify_results(
     let mut filled = 0usize;
     let mut written = 0usize;
     let mut done: Vec<String> = Vec::new();
+
+    // Crash-guard against `lofty` panicking (`wasm error: unreachable`) on
+    // corrupt audio files: if the previous run died mid-write on a file,
+    // move that file to `verify.crash_bad.{library_id}` and skip its tag
+    // writes so it can never trap the verify queue in a permanent crash loop.
+    let inflight_key = format!("verify.inflight.{library_id}");
+    let crash_bad_key = format!("verify.crash_bad.{library_id}");
+    let mut crash_bad: std::collections::HashSet<String> = crate::store::kv()
+        .get(&crash_bad_key)
+        .ok()
+        .flatten()
+        .and_then(|v| serde_json::from_slice(&v).ok())
+        .unwrap_or_default();
+    if let Ok(Some(prev)) = crate::store::kv().get(&inflight_key) {
+        let bad_rel = String::from_utf8_lossy(&prev).trim().to_string();
+        if !bad_rel.is_empty() && crash_bad.insert(bad_rel.clone()) {
+            crate::wasm::log_warn(&format!(
+                "verify: skipping tag writes for {bad_rel} (crashed parser on previous attempt)"
+            ));
+            if let Ok(v) = serde_json::to_vec(&crash_bad) {
+                let _ = crate::store::kv().set(&crash_bad_key, v);
+            }
+        }
+        let _ = crate::store::kv().delete(&inflight_key);
+    }
+
     for (idx, entry) in &results {
         if entry.get("ok").and_then(|o| o.as_bool()) != Some(true) {
             // Failed / mtime-rejected: leave it in the unverified list so the
@@ -414,6 +440,7 @@ pub(super) fn _process_verify_results(
             .unwrap_or(idx);
         let rel = sidecar_result_rel(library_id, path);
         let key = file_key(library_id, &rel);
+        let skip_tag_write = crash_bad.contains(&rel);
         if let Ok(Some(v)) = crate::store::kv().get(&key) {
             if let Ok(mut val) = serde_json::from_slice::<Value>(&v) {
                 if let Some(tags) = val.get_mut("tags") {
@@ -437,13 +464,6 @@ pub(super) fn _process_verify_results(
                                 t.insert("mbid_album".into(), serde_json::Value::String(album_mbid));
                                 t.insert("mbid_recording".into(), serde_json::Value::String(recording_mbid));
                             }
-                            // Force-fingerprint reparse: the match's artist
-                            // resolves placeholder tracks (missing / Unknown /
-                            // Various Artists). Fill KV, then the file tag
-                            // (apply mode, budgeted — remaining file writes
-                            // are lost only if the 10s budget breaks mid-batch;
-                            // KV stays correct either way). ponytail: ≤100
-                            // entries per job, each write is a few ms.
                             let current = t.get("artist").and_then(|a| a.as_str()).unwrap_or("");
                             let candidate = crate::tags::artist_fill_candidate(
                                 current,
@@ -455,7 +475,8 @@ pub(super) fn _process_verify_results(
                             if let Some(artist) = candidate {
                                 t.insert("artist".into(), serde_json::Value::String(artist.clone()));
                                 filled += 1;
-                                if mode_apply && file_write_ms < FILE_WRITE_BUDGET_MS {
+                                if mode_apply && !skip_tag_write && file_write_ms < FILE_WRITE_BUDGET_MS {
+                                    let _ = crate::store::kv().set(&inflight_key, rel.as_bytes().to_vec());
                                     let wt = std::time::Instant::now();
                                     match crate::tags::fill_placeholder_artist(&root.join(&rel), &artist) {
                                         Ok(true) => written += 1,
@@ -465,6 +486,7 @@ pub(super) fn _process_verify_results(
                                         )),
                                     }
                                     file_write_ms += wt.elapsed().as_millis();
+                                    let _ = crate::store::kv().delete(&inflight_key);
                                 }
                             }
                         }
@@ -478,14 +500,17 @@ pub(super) fn _process_verify_results(
                 // next index pass sees the post-flag-write mtime instead of a
                 // stale value. Budget counts only file I/O (not KV round-trips).
                 if mode_apply
+                    && !skip_tag_write
                     && file_write_ms < FILE_WRITE_BUDGET_MS
                     && !crate::organizer::force_unknown_artist(cfg, entry_tags.as_ref())
                 {
+                    let _ = crate::store::kv().set(&inflight_key, rel.as_bytes().to_vec());
                     let wt = std::time::Instant::now();
                     if let Err(e) = crate::tags::mark_checked(&root.join(&rel), crate::tags::FLAG_ACOUSTID) {
                         crate::wasm::log_warn(&format!("verify: acoustid flag {rel}: {e}"));
                     }
                     file_write_ms += wt.elapsed().as_millis();
+                    let _ = crate::store::kv().delete(&inflight_key);
                 }
                 // Sync the entry's mtime to disk truth after all file writes.
                 val["mtime"] = serde_json::json!(file_mtime(&root.join(&rel)));
