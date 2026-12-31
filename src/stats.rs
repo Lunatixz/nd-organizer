@@ -676,6 +676,21 @@ pub mod host_stats {
         let _ = crate::store::kv().set(key, value.to_string().into_bytes());
     }
 
+    fn load_all_tallies() -> Vec<StarTally> {
+        let Ok(keys) = crate::store::kv().list("star.tally.") else {
+            return Vec::new();
+        };
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        let Ok(vals) = crate::store::kv().get_many(keys) else {
+            return Vec::new();
+        };
+        vals.into_values()
+            .filter_map(|v| serde_json::from_slice::<StarTally>(&v).ok())
+            .collect()
+    }
+
     pub fn publish_star_ratings(cfg: &Config) -> Result<usize, String> {
         use crate::config::Mode;
         if !cfg.star_tally_enabled || cfg.mode != Mode::Apply {
@@ -689,13 +704,11 @@ pub mod host_stats {
         let mut loved_ops = 0usize;
         let stats_start = std::time::Instant::now();
         let stats_budget = std::time::Duration::from_secs(6);
-        if let Ok(keys) = crate::store::kv().list("star.tally.") {
-            for k in keys {
-                if published >= 10 || stats_start.elapsed() >= stats_budget {
-                    break; // cap per pass; the rest publish on later passes
-                }
-                let Ok(Some(v)) = crate::store::kv().get(&k) else { continue };
-                let Ok(mut t) = serde_json::from_slice::<StarTally>(&v) else { continue };
+        let all_tallies = load_all_tallies();
+        for mut t in all_tallies.clone() {
+            if published >= 10 || stats_start.elapsed() >= stats_budget {
+                break; // cap per pass; the rest publish on later passes
+            }
                 if t.id.is_empty() || t.path.is_empty() {
                     continue;
                 }
@@ -751,7 +764,6 @@ pub mod host_stats {
                         )),
                     }
                 }
-            }
         }
         // Push ratings to Lidarr (album + track) when enabled. Only for
         // Lidarr-tracked artists; best-effort, never fails the run.
@@ -763,20 +775,17 @@ pub mod host_stats {
             let mut lidarr_track_ops = 0usize;
             let lidarr_start = std::time::Instant::now();
             let lidarr_budget = std::time::Duration::from_secs(5);
-            if let Ok(keys) = crate::store::kv().list("star.tally.") {
-                for k in keys {
-                    if lidarr_track_ops >= 50 || lidarr_start.elapsed() >= lidarr_budget {
-                        break;
-                    }
-                    let Ok(Some(v)) = crate::store::kv().get(&k) else { continue };
-                    let Ok(t) = serde_json::from_slice::<StarTally>(&v) else { continue };
+            for t in &all_tallies {
+                if lidarr_track_ops >= 50 || lidarr_start.elapsed() >= lidarr_budget {
+                    break;
+                }
                     if t.id.is_empty() || t.path.is_empty() {
                         continue;
                     }
                     if t.full + t.half + t.skips < cfg.star_min_samples as i64 {
                         continue;
                     }
-                    let stars = star_rating(&t);
+                    let stars = star_rating(t);
                     if stars <= 0.0 {
                         continue;
                     }
@@ -858,7 +867,6 @@ pub mod host_stats {
                             }
                         }
                     }
-                }
             }
             if lidarr_album_ops > 0 || lidarr_track_ops > 0 {
                 crate::wasm::log_info(&format!(
@@ -874,20 +882,17 @@ pub mod host_stats {
             let mut artist_ratings: std::collections::HashMap<String, Vec<f64>> = std::collections::HashMap::new();
             let lb_start = std::time::Instant::now();
             let lb_budget = std::time::Duration::from_secs(5);
-            if let Ok(keys) = crate::store::kv().list("star.tally.") {
-                for k in keys {
-                    if lb_ops >= 50 || lb_start.elapsed() >= lb_budget {
-                        break;
-                    }
-                    let Ok(Some(v)) = crate::store::kv().get(&k) else { continue };
-                    let Ok(t) = serde_json::from_slice::<StarTally>(&v) else { continue };
+            for t in &all_tallies {
+                if lb_ops >= 50 || lb_start.elapsed() >= lb_budget {
+                    break;
+                }
                     if t.id.is_empty() || t.path.is_empty() {
                         continue;
                     }
                     if t.full + t.half + t.skips < cfg.star_min_samples as i64 {
                         continue;
                     }
-                    let stars = star_rating(&t);
+                    let stars = star_rating(t);
                     if stars <= 0.0 {
                         continue;
                     }
@@ -939,7 +944,6 @@ pub mod host_stats {
                             }
                         }
                     }
-                }
             }
             // Submit average artist ratings to ListenBrainz (differ-checked
             // against the last pushed average).
@@ -1138,16 +1142,13 @@ pub mod host_stats {
         let start = std::time::Instant::now();
         let budget = std::time::Duration::from_secs(4);
         let max_per_pass = 20;
-        if let Ok(keys) = crate::store::kv().list("star.tally.") {
-            for k in keys {
-                if written >= max_per_pass || start.elapsed() >= budget {
-                    break;
-                }
-                let Ok(Some(v)) = crate::store::kv().get(&k) else { continue };
-                let Ok(t) = serde_json::from_slice::<StarTally>(&v) else { continue };
-                if t.path.is_empty() || !std::path::Path::new(&t.path).exists() {
-                    continue;
-                }
+        for t in load_all_tallies() {
+            if written >= max_per_pass || start.elapsed() >= budget {
+                break;
+            }
+            if t.path.is_empty() || !std::path::Path::new(&t.path).exists() {
+                continue;
+            }
                 let total = t.full + t.half + t.skips;
                 let stars = if total >= cfg.star_min_samples as i64 {
                     Some(star_rating(&t))
@@ -1180,7 +1181,6 @@ pub mod host_stats {
                     Ok(()) => written += 1,
                     Err(e) => crate::wasm::log_warn(&format!("write playback meta {abs}: {e}")),
                 }
-            }
         }
         Ok(written)
     }
