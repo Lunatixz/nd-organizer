@@ -639,19 +639,22 @@ pub mod host_stats {
     /// Drop tallies whose file no longer exists on disk. Returns removed count.
     pub fn prune_star_tallies() -> usize {
         let mut removed = 0;
-        if let Ok(keys) = crate::store::kv().list("star.tally.") {
-            for k in keys {
-                let Ok(Some(v)) = crate::store::kv().get(&k) else { continue };
-                let Ok(t) = serde_json::from_slice::<StarTally>(&v) else { continue };
-                if t.path.is_empty() {
-                    continue;
-                }
-                if std::path::Path::new(&t.path).exists() {
-                    continue;
-                }
-                let _ = crate::store::kv().delete(&k);
-                removed += 1;
+        let Ok(keys) = crate::store::kv().list("star.tally.") else {
+            return 0;
+        };
+        if keys.is_empty() {
+            return 0;
+        }
+        let Ok(vals) = crate::store::kv().get_many(keys) else {
+            return 0;
+        };
+        for (k, v) in vals {
+            let Ok(t) = serde_json::from_slice::<StarTally>(&v) else { continue };
+            if t.path.is_empty() || std::path::Path::new(&t.path).exists() {
+                continue;
             }
+            let _ = crate::store::kv().delete(&k);
+            removed += 1;
         }
         removed
     }
@@ -738,7 +741,37 @@ pub mod host_stats {
         }
     }
 
+    /// Run both outward star-rating publishing and playback-meta file tag writes
+    /// sharing a single batched load of `star.tally.*`.
+    pub fn publish_and_write_playback_meta(cfg: &Config) -> (usize, usize) {
+        use crate::config::Mode;
+        if cfg.mode != Mode::Apply || (!cfg.star_tally_enabled && !cfg.write_playcount) {
+            return (0, 0);
+        }
+        let all_tallies = load_all_tallies();
+        let published = match publish_star_ratings_with(cfg, &all_tallies) {
+            Ok(n) => n,
+            Err(e) => {
+                crate::wasm::log_warn(&format!("publish_star_ratings: {e}"));
+                0
+            }
+        };
+        let written = match write_playback_meta_tags_with(cfg, &all_tallies) {
+            Ok(n) => n,
+            Err(e) => {
+                crate::wasm::log_warn(&format!("write_playback_meta_tags: {e}"));
+                0
+            }
+        };
+        (published, written)
+    }
+
     pub fn publish_star_ratings(cfg: &Config) -> Result<usize, String> {
+        let all_tallies = load_all_tallies();
+        publish_star_ratings_with(cfg, &all_tallies)
+    }
+
+    fn publish_star_ratings_with(cfg: &Config, all_tallies: &[StarTally]) -> Result<usize, String> {
         use crate::config::Mode;
         if !cfg.star_tally_enabled || cfg.mode != Mode::Apply {
             return Ok(0);
@@ -753,10 +786,9 @@ pub mod host_stats {
         let mut loved_ops = 0usize;
         let stats_start = std::time::Instant::now();
         let stats_budget = std::time::Duration::from_secs(5);
-        let all_tallies = load_all_tallies();
         let star_pub_map = load_prefix_map("star.pub.");
         let mut rating_pub_map = load_prefix_map("rating.pub.");
-        for mut t in all_tallies.clone() {
+        for mut t in all_tallies.iter().cloned() {
             if published >= 10
                 || stats_start.elapsed() >= stats_budget
                 || overall_start.elapsed() >= overall_budget
@@ -828,7 +860,7 @@ pub mod host_stats {
             let mut lidarr_track_ops = 0usize;
             let lidarr_start = std::time::Instant::now();
             let lidarr_budget = std::time::Duration::from_secs(4);
-            for t in &all_tallies {
+            for t in all_tallies {
                 if lidarr_track_ops >= 50
                     || lidarr_start.elapsed() >= lidarr_budget
                     || overall_start.elapsed() >= overall_budget
@@ -898,7 +930,7 @@ pub mod host_stats {
                             } else {
                                 None
                             };
-                            if let Some(album_stars) = album_rating_from_tallies(&all_tallies, &album_dir, nfo_rating) {
+                            if let Some(album_stars) = album_rating_from_tallies(all_tallies, &album_dir, nfo_rating) {
                                 let rk = format!(
                                     "rating.pub.la.{:016x}",
                                     crate::state::fnv1a64(&format!("{}|{}", album_dir, t.artist))
@@ -940,7 +972,7 @@ pub mod host_stats {
             let mut artist_ratings: std::collections::HashMap<String, Vec<f64>> = std::collections::HashMap::new();
             let lb_start = std::time::Instant::now();
             let lb_budget = std::time::Duration::from_secs(4);
-            for t in &all_tallies {
+            for t in all_tallies {
                 if lb_ops >= 50
                     || lb_start.elapsed() >= lb_budget
                     || overall_start.elapsed() >= overall_budget
@@ -1198,6 +1230,11 @@ pub mod host_stats {
     /// tracked file's tags. Opt-in via `writePlaycount`, apply mode only. Loved
     /// is derived from the rating (>= 3 stars), per the "loved = 3+ stars" rule.
     pub fn write_playback_meta_tags(cfg: &Config) -> Result<usize, String> {
+        let all_tallies = load_all_tallies();
+        write_playback_meta_tags_with(cfg, &all_tallies)
+    }
+
+    fn write_playback_meta_tags_with(cfg: &Config, all_tallies: &[StarTally]) -> Result<usize, String> {
         use crate::config::Mode;
         if !cfg.write_playcount || cfg.mode != Mode::Apply {
             return Ok(0);
@@ -1206,7 +1243,7 @@ pub mod host_stats {
         let start = std::time::Instant::now();
         let budget = std::time::Duration::from_secs(4);
         let max_per_pass = 20;
-        for t in load_all_tallies() {
+        for t in all_tallies {
             if written >= max_per_pass || start.elapsed() >= budget {
                 break;
             }
@@ -1215,7 +1252,7 @@ pub mod host_stats {
             }
                 let total = t.full + t.half + t.skips;
                 let stars = if total >= cfg.star_min_samples as i64 {
-                    Some(star_rating(&t))
+                    Some(star_rating(t))
                 } else {
                     None
                 };

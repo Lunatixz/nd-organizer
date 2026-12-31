@@ -392,6 +392,7 @@ pub(super) fn _process_verify_results(
     // mount_point root (sidecar paths are remapped by sidecar_result_rel).
     let root = lib_root(library_id)?;
     let mode_apply = cfg.mode == Mode::Apply;
+    let is_meta_only = crate::wasm::meta_only_library(cfg).is_some_and(|id| id == library_id);
     const FILE_WRITE_BUDGET_MS: u128 = 10_000;
     let mut file_write_ms: u128 = 0;
     let mut processed = 0usize;
@@ -498,8 +499,10 @@ pub(super) fn _process_verify_results(
                     .and_then(|tg| serde_json::from_value::<TrackTags>(tg.clone()).ok());
                 // Stamp ND_ACOUSTID_CHECKED BEFORE recording mtime in KV so the
                 // next index pass sees the post-flag-write mtime instead of a
-                // stale value. Budget counts only file I/O (not KV round-trips).
+                // stale value. Skip flagging files on meta_only_library (/music)
+                // to avoid unnecessary tag I/O on already-organized tracks.
                 if mode_apply
+                    && !is_meta_only
                     && !skip_tag_write
                     && file_write_ms < FILE_WRITE_BUDGET_MS
                     && !crate::organizer::force_unknown_artist(cfg, entry_tags.as_ref())

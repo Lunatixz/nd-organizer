@@ -215,6 +215,10 @@ def _sidecar_card(name, status, logs):
                 esc(hm_label),
                 status.get("holidayPoolSize", 0),
                 status.get("holidayInjected", 0))
+            recent_hol = status.get("holidayRecent") or []
+            if recent_hol:
+                items = ", ".join(esc(r.get("title") or "?") for r in recent_hol[-4:])
+                stats += "<div class='note'>Recent holiday mix: %s</div>" % items
         elif "analyses" in status:  # essentia
             st = status.get("stats") or {}
             stats = ("<div class='sc-stats'><span>analyses <b>%s</b></span>"

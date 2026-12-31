@@ -104,6 +104,7 @@ HOLIDAY_POOL = []              # cached holiday track dicts from Navidrome
 HOLIDAY_POOL_TS = 0.0
 HOLIDAY_POOL_LOCK = threading.Lock()
 HOLIDAY_INJECTED = 0
+HOLIDAY_RECENT = collections.deque(maxlen=12)
 
 
 def is_holiday_mix_active(now=None):
@@ -201,6 +202,11 @@ def inject_holiday_songs(songs, pool, ratio):
     for i, hs in enumerate(pick):
         pos = min(len(out), (i + 1) * step + i)
         out.insert(pos, hs)
+        HOLIDAY_RECENT.append({
+            "title": str(hs.get("title") or "")[:48],
+            "artist": str(hs.get("artist") or "")[:36],
+            "ts": int(time.time()),
+        })
     return out, len(pick)
 
 
@@ -618,6 +624,7 @@ class Handler(BaseHTTPRequestHandler):
                 "holidayMixRatio": HOLIDAY_MIX_RATIO,
                 "holidayPoolSize": len(HOLIDAY_POOL),
                 "holidayInjected": HOLIDAY_INJECTED,
+                "holidayRecent": list(HOLIDAY_RECENT),
                 "coverage": dict(COVERAGE),
                 "skipMode": SKIP_MODE,
                 "streams": list(STREAMS),

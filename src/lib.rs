@@ -834,25 +834,11 @@ pub(crate) mod wasm {
                 },
                 "stats_heavy" => {
                     // Heavy stats ops that don't fit the light stats arm's
-                    // budget: publish star ratings/LOVED outward (Navidrome
-                    // setRating/star, Lidarr, ListenBrainz) and write
-                    // playcount/RATING/LOVED back to files (writePlaycount).
-                    // Each op caps itself per pass; self-re-enqueues while it
-                    // made progress, and the stats pass re-arms us.
-                    let published = match crate::stats::host_stats::publish_star_ratings(&cfg) {
-                        Ok(n) => n,
-                        Err(e) => {
-                            crate::wasm::log_warn(&format!("publish_star_ratings: {e}"));
-                            0usize
-                        }
-                    };
-                    let written = match crate::stats::host_stats::write_playback_meta_tags(&cfg) {
-                        Ok(n) => n,
-                        Err(e) => {
-                            crate::wasm::log_warn(&format!("write_playback_meta_tags: {e}"));
-                            0usize
-                        }
-                    };
+                    // budget: publish star ratings/LOVED outward and write
+                    // playcount/RATING/LOVED back to files, sharing one
+                    // batched KV read of `star.tally.*`.
+                    let (published, written) =
+                        crate::stats::host_stats::publish_and_write_playback_meta(&cfg);
                     if published > 0 || written > 0 {
                         let _ = enqueue("stats_heavy", 0, "", "");
                     }
@@ -1680,6 +1666,23 @@ pub(crate) mod wasm {
         }
         if cfg.trigger_scan_after_run && scan_user(cfg).is_empty() {
             w.push("triggerScanAfterRun is on but no Navidrome user is available (grant one in User Access, or set scanUser)".into());
+        }
+        if let Ok(bad_keys) = crate::store::kv().list("verify.crash_bad.") {
+            let mut bad_files: Vec<String> = Vec::new();
+            for k in bad_keys {
+                if let Ok(Some(v)) = crate::store::kv().get(&k) {
+                    if let Ok(list) = serde_json::from_slice::<Vec<String>>(&v) {
+                        bad_files.extend(list);
+                    }
+                }
+            }
+            if !bad_files.is_empty() {
+                let preview = bad_files.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+                w.push(format!(
+                    "{} corrupt/unwritable audio file(s) skipped by verify tag-write guard (e.g. {preview})",
+                    bad_files.len()
+                ));
+            }
         }
         if !cfg.lidarr_url.trim().is_empty() {
             let mut h = HashMap::new();
