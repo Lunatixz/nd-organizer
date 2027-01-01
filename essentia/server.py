@@ -36,6 +36,14 @@ import functools
 import json
 import logging
 import os
+# Cap TensorFlow / OpenMP / BLAS thread pools before importing essentia so
+# models don't oversubscribe a 2-core container or deadlock on startup.
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("TF_NUM_INTRAOP_THREADS", "1")
+os.environ.setdefault("TF_NUM_INTEROP_THREADS", "1")
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
 import struct
 import sys
 import threading
@@ -53,6 +61,7 @@ log = logging.getLogger("essentia")
 LOG_BUFFER = collections.deque(maxlen=500)
 ANALYSIS_CACHE = collections.OrderedDict()  # (path, flags...) -> (result, mtime, ts)
 _CACHE_LOCK = threading.Lock()
+_TF_LOCK = threading.Lock()
 MAX_CACHE_SIZE = 256
 MAX_POST_BODY = 10 * 1024 * 1024  # 10 MB
 
@@ -191,12 +200,33 @@ def load_models():
         except Exception as e:
             log.warning("Failed to load genre labels: %s", e)
 
+    effnet_emb_model = None
+    musicnn_emb_model = None
+
+    def get_effnet():
+        nonlocal effnet_emb_model
+        if effnet_emb_model is None and os.path.exists(embedding_path):
+            import essentia.standard as es
+            effnet_emb_model = es.TensorflowPredictEffnetDiscogs(
+                graphFilename=embedding_path, output="PartitionedCall:1"
+            )
+        return effnet_emb_model
+
+    def get_musicnn(m_path):
+        nonlocal musicnn_emb_model
+        if musicnn_emb_model is None and os.path.exists(m_path):
+            import essentia.standard as es
+            musicnn_emb_model = es.TensorflowPredictMusiCNN(
+                graphFilename=m_path, output="model/dropout_1/Identity"
+            )
+        return musicnn_emb_model
+
     # Genre model: needs embedding model (EffNetDiscogs) + classification head (TensorflowPredict2D)
     if os.path.exists(genre_path) and os.path.exists(embedding_path):
         try:
             import essentia.standard as es
             GENRE_MODEL = {
-                "embedding": es.TensorflowPredictEffnetDiscogs(graphFilename=embedding_path, output="PartitionedCall:1"),
+                "embedding": get_effnet(),
                 "classifier": es.TensorflowPredict2D(graphFilename=genre_path, input="serving_default_model_Placeholder", output="PartitionedCall:0"),
             }
             log.info("Genre model loaded (EffNetDiscogs + Discogs400 classifier)")
@@ -222,7 +252,7 @@ def load_models():
         try:
             import essentia.standard as es
             MOOD_MODEL = {
-                "embedding": es.TensorflowPredictMusiCNN(graphFilename=musicnn_path, output="model/dropout_1/Identity"),
+                "embedding": get_musicnn(musicnn_path),
                 "classifier": es.TensorflowPredict2D(graphFilename=mood_path, input="serving_default_model_Placeholder", output="PartitionedCall:0"),
             }
             log.info("Mood model loaded (MusiCNN + Moods MIREX classifier)")
@@ -240,7 +270,7 @@ def load_models():
         try:
             import essentia.standard as es
             VOICE_MODEL = {
-                "embedding": es.TensorflowPredictMusiCNN(graphFilename=musicnn_path, output="model/dropout_1/Identity"),
+                "embedding": get_musicnn(musicnn_path),
                 "classifier": es.TensorflowPredict2D(graphFilename=voice_path, input="model/Placeholder", output="model/Softmax"),
             }
             log.info("Voice model loaded (MusiCNN + voice/instrumental classifier)")
@@ -257,7 +287,7 @@ def load_models():
         try:
             import essentia.standard as es
             DANCE_MODEL = {
-                "embedding": es.TensorflowPredictEffnetDiscogs(graphFilename=embedding_path, output="PartitionedCall:1"),
+                "embedding": get_effnet(),
                 "classifier": es.TensorflowPredict2D(graphFilename=dance_path, input="model/Placeholder", output="model/Softmax"),
             }
             log.info("Danceability model loaded")
@@ -272,7 +302,7 @@ def load_models():
         try:
             import essentia.standard as es
             GENDER_MODEL = {
-                "embedding": es.TensorflowPredictEffnetDiscogs(graphFilename=embedding_path, output="PartitionedCall:1"),
+                "embedding": get_effnet(),
                 "classifier": es.TensorflowPredict2D(graphFilename=gender_path, input="model/Placeholder", output="model/Softmax"),
             }
             log.info("Gender model loaded")
@@ -287,7 +317,7 @@ def load_models():
         try:
             import essentia.standard as es
             DEAM_MODEL = {
-                "embedding": es.TensorflowPredictMusiCNN(graphFilename=musicnn_path, output="model/dropout_1/Identity"),
+                "embedding": get_musicnn(musicnn_path),
                 "classifier": es.TensorflowPredict2D(graphFilename=deam_path, input="model/Placeholder", output="model/Identity"),
             }
             log.info("Arousal/valence model loaded (DEAM)")
@@ -302,7 +332,7 @@ def load_models():
         try:
             import essentia.standard as es
             APPROACH_MODEL = {
-                "embedding": es.TensorflowPredictEffnetDiscogs(graphFilename=embedding_path, output="PartitionedCall:1"),
+                "embedding": get_effnet(),
                 "classifier": es.TensorflowPredict2D(graphFilename=approach_path, input="model/Placeholder", output="model/Softmax"),
             }
             log.info("Approachability model loaded")
@@ -317,7 +347,7 @@ def load_models():
         try:
             import essentia.standard as es
             ENGAGE_MODEL = {
-                "embedding": es.TensorflowPredictEffnetDiscogs(graphFilename=embedding_path, output="PartitionedCall:1"),
+                "embedding": get_effnet(),
                 "classifier": es.TensorflowPredict2D(graphFilename=engage_path, input="model/Placeholder", output="model/Softmax"),
             }
             log.info("Engagement model loaded")
@@ -332,7 +362,7 @@ def load_models():
         try:
             import essentia.standard as es
             TIMBRE_MODEL = {
-                "embedding": es.TensorflowPredictEffnetDiscogs(graphFilename=embedding_path, output="PartitionedCall:1"),
+                "embedding": get_effnet(),
                 "classifier": es.TensorflowPredict2D(graphFilename=timbre_path, input="model/Placeholder", output="model/Softmax"),
             }
             log.info("Timbre model loaded")
@@ -464,140 +494,140 @@ def _analyze_essentia(audio, path, genres, moods, structure, chroma, bpm):
     effnet_emb = None
     musicnn_emb = None
 
-    # Genre prediction: EffNetDiscogs → classifier
-    if genres and GENRE_MODEL is not None:
-        try:
-            if effnet_emb is None:
-                effnet_emb = GENRE_MODEL["embedding"](audio_16k)
-            preds = GENRE_MODEL["classifier"](effnet_emb)[0]
-            top = sorted(enumerate(preds), key=lambda x: x[1], reverse=True)[:10]
-            for idx, score in top:
-                if idx < len(GENRE_LABELS) and score > 0.05:
-                    result["genres"].append({"name": GENRE_LABELS[idx], "score": round(float(score), 4)})
-        except Exception as e:
-            log.warning("genre prediction failed for %s: %s", path, e)
+    with _TF_LOCK:
+        # Genre prediction: EffNetDiscogs → classifier
+        if genres and GENRE_MODEL is not None:
+            try:
+                if effnet_emb is None:
+                    effnet_emb = GENRE_MODEL["embedding"](audio_16k)
+                preds = GENRE_MODEL["classifier"](effnet_emb)[0]
+                top = sorted(enumerate(preds), key=lambda x: x[1], reverse=True)[:10]
+                for idx, score in top:
+                    if idx < len(GENRE_LABELS) and score > 0.05:
+                        result["genres"].append({"name": GENRE_LABELS[idx], "score": round(float(score), 4)})
+            except Exception as e:
+                log.warning("genre prediction failed for %s: %s", path, e)
 
-    # Mood prediction: MusiCNN → classifier (5 mood clusters)
-    if moods and MOOD_MODEL is not None:
-        try:
-            if musicnn_emb is None:
-                musicnn_emb = MOOD_MODEL["embedding"](audio_16k)
-            preds = MOOD_MODEL["classifier"](musicnn_emb)[0]
-            mood_labels = [
-                "passionate, rousing, confident, boisterous, rowdy",
-                "rollicking, cheerful, fun, sweet, amiable/good natured",
-                "literate, poignant, wistful, bittersweet, autumnal, brooding",
-                "humorous, silly, campy, quirky, whimsical, witty, wry",
-                "aggressive, fiery, tense/anxious, intense, volatile, visceral",
-            ]
-            top = sorted(enumerate(preds), key=lambda x: x[1], reverse=True)[:5]
-            for idx, score in top:
-                if idx < len(mood_labels) and score > 0.05:
-                    result["moods"].append({"name": mood_labels[idx], "score": round(float(score), 4)})
-        except Exception as e:
-            log.warning("mood prediction failed for %s: %s", path, e)
+        # Mood prediction: MusiCNN → classifier (5 mood clusters)
+        if moods and MOOD_MODEL is not None:
+            try:
+                if musicnn_emb is None:
+                    musicnn_emb = MOOD_MODEL["embedding"](audio_16k)
+                preds = MOOD_MODEL["classifier"](musicnn_emb)[0]
+                mood_labels = [
+                    "passionate, rousing, confident, boisterous, rowdy",
+                    "rollicking, cheerful, fun, sweet, amiable/good natured",
+                    "literate, poignant, wistful, bittersweet, autumnal, brooding",
+                    "humorous, silly, campy, quirky, whimsical, witty, wry",
+                    "aggressive, fiery, tense/anxious, intense, volatile, visceral",
+                ]
+                top = sorted(enumerate(preds), key=lambda x: x[1], reverse=True)[:5]
+                for idx, score in top:
+                    if idx < len(mood_labels) and score > 0.05:
+                        result["moods"].append({"name": mood_labels[idx], "score": round(float(score), 4)})
+            except Exception as e:
+                log.warning("mood prediction failed for %s: %s", path, e)
 
-    # Voice/instrumental: MusiCNN → classifier
-    if run_extras and VOICE_MODEL is not None:
-        try:
-            if musicnn_emb is None:
-                musicnn_emb = VOICE_MODEL["embedding"](audio_16k)
-            preds = VOICE_MODEL["classifier"](musicnn_emb)[0]
-            voice_labels = ["instrumental", "voice"]
-            top = sorted(enumerate(preds), key=lambda x: x[1], reverse=True)[:2]
-            for idx, score in top:
-                if idx < len(voice_labels) and score > 0.05:
-                    result["voice"] = voice_labels[idx]
-                    result["voice_score"] = round(float(score), 4)
-        except Exception as e:
-            log.warning("voice prediction failed for %s: %s", path, e)
+        # Voice/instrumental: MusiCNN → classifier
+        if run_extras and VOICE_MODEL is not None:
+            try:
+                if musicnn_emb is None:
+                    musicnn_emb = VOICE_MODEL["embedding"](audio_16k)
+                preds = VOICE_MODEL["classifier"](musicnn_emb)[0]
+                voice_labels = ["instrumental", "voice"]
+                top = sorted(enumerate(preds), key=lambda x: x[1], reverse=True)[:2]
+                for idx, score in top:
+                    if idx < len(voice_labels) and score > 0.05:
+                        result["voice"] = voice_labels[idx]
+                        result["voice_score"] = round(float(score), 4)
+            except Exception as e:
+                log.warning("voice prediction failed for %s: %s", path, e)
 
-    # Danceability: EffNetDiscogs → classifier
-    if run_extras and DANCE_MODEL is not None:
-        try:
-            if effnet_emb is None:
-                effnet_emb = DANCE_MODEL["embedding"](audio_16k)
-            preds = DANCE_MODEL["classifier"](effnet_emb)[0]
-            dance_labels = ["danceable", "not_danceable"]
-            top = sorted(enumerate(preds), key=lambda x: x[1], reverse=True)[:2]
-            for idx, score in top:
-                if idx < len(dance_labels) and score > 0.05:
-                    result["danceability"] = dance_labels[idx]
-                    result["danceability_score"] = round(float(score), 4)
-        except Exception as e:
-            log.warning("danceability prediction failed for %s: %s", path, e)
+        # Danceability: EffNetDiscogs → classifier
+        if run_extras and DANCE_MODEL is not None:
+            try:
+                if effnet_emb is None:
+                    effnet_emb = DANCE_MODEL["embedding"](audio_16k)
+                preds = DANCE_MODEL["classifier"](effnet_emb)[0]
+                dance_labels = ["danceable", "not_danceable"]
+                top = sorted(enumerate(preds), key=lambda x: x[1], reverse=True)[:2]
+                for idx, score in top:
+                    if idx < len(dance_labels) and score > 0.05:
+                        result["danceability"] = dance_labels[idx]
+                        result["danceability_score"] = round(float(score), 4)
+            except Exception as e:
+                log.warning("danceability prediction failed for %s: %s", path, e)
 
-    # Voice gender: EffNetDiscogs → classifier
-    if run_extras and GENDER_MODEL is not None:
-        try:
-            if effnet_emb is None:
-                effnet_emb = GENDER_MODEL["embedding"](audio_16k)
-            preds = GENDER_MODEL["classifier"](effnet_emb)[0]
-            gender_labels = ["female", "male"]
-            top = sorted(enumerate(preds), key=lambda x: x[1], reverse=True)[:2]
-            for idx, score in top:
-                if idx < len(gender_labels) and score > 0.05:
-                    result["gender"] = gender_labels[idx]
-                    result["gender_score"] = round(float(score), 4)
-        except Exception as e:
-            log.warning("gender prediction failed for %s: %s", path, e)
+        # Voice gender: EffNetDiscogs → classifier
+        if run_extras and GENDER_MODEL is not None:
+            try:
+                if effnet_emb is None:
+                    effnet_emb = GENDER_MODEL["embedding"](audio_16k)
+                preds = GENDER_MODEL["classifier"](effnet_emb)[0]
+                gender_labels = ["female", "male"]
+                top = sorted(enumerate(preds), key=lambda x: x[1], reverse=True)[:2]
+                for idx, score in top:
+                    if idx < len(gender_labels) and score > 0.05:
+                        result["gender"] = gender_labels[idx]
+                        result["gender_score"] = round(float(score), 4)
+            except Exception as e:
+                log.warning("gender prediction failed for %s: %s", path, e)
 
-    # Arousal/valence: MusiCNN → regression (valence, arousal 1-9)
-    if run_extras and DEAM_MODEL is not None:
-        try:
-            if musicnn_emb is None:
-                musicnn_emb = DEAM_MODEL["embedding"](audio_16k)
-            preds = DEAM_MODEL["classifier"](musicnn_emb)[0]
-            result["valence"] = round(float(preds[0]), 2)
-            result["arousal"] = round(float(preds[1]), 2)
-        except Exception as e:
-            log.warning("arousal/valence prediction failed for %s: %s", path, e)
+        # Arousal/valence: MusiCNN → regression (valence, arousal 1-9)
+        if run_extras and DEAM_MODEL is not None:
+            try:
+                if musicnn_emb is None:
+                    musicnn_emb = DEAM_MODEL["embedding"](audio_16k)
+                preds = DEAM_MODEL["classifier"](musicnn_emb)[0]
+                result["valence"] = round(float(preds[0]), 2)
+                result["arousal"] = round(float(preds[1]), 2)
+            except Exception as e:
+                log.warning("arousal/valence prediction failed for %s: %s", path, e)
 
-    # Approachability: EffNetDiscogs → classifier
-    if run_extras and APPROACH_MODEL is not None:
-        try:
-            if effnet_emb is None:
-                effnet_emb = APPROACH_MODEL["embedding"](audio_16k)
-            preds = APPROACH_MODEL["classifier"](effnet_emb)[0]
-            approach_labels = ["not_approachable", "approachable"]
-            top = sorted(enumerate(preds), key=lambda x: x[1], reverse=True)[:2]
-            for idx, score in top:
-                if idx < len(approach_labels) and score > 0.05:
-                    result["approachability"] = approach_labels[idx]
-                    result["approachability_score"] = round(float(score), 4)
-        except Exception as e:
-            log.warning("approachability prediction failed for %s: %s", path, e)
+        # Approachability: EffNetDiscogs → classifier
+        if run_extras and APPROACH_MODEL is not None:
+            try:
+                if effnet_emb is None:
+                    effnet_emb = APPROACH_MODEL["embedding"](audio_16k)
+                preds = APPROACH_MODEL["classifier"](effnet_emb)[0]
+                approach_labels = ["not_approachable", "approachable"]
+                top = sorted(enumerate(preds), key=lambda x: x[1], reverse=True)[:2]
+                for idx, score in top:
+                    if idx < len(approach_labels) and score > 0.05:
+                        result["approachability"] = approach_labels[idx]
+                        result["approachability_score"] = round(float(score), 4)
+            except Exception as e:
+                log.warning("approachability prediction failed for %s: %s", path, e)
 
-    # Engagement: EffNetDiscogs → classifier
-    if run_extras and ENGAGE_MODEL is not None:
-        try:
-            if effnet_emb is None:
-                effnet_emb = ENGAGE_MODEL["embedding"](audio_16k)
-            preds = ENGAGE_MODEL["classifier"](effnet_emb)[0]
-            engage_labels = ["not_engaging", "engaging"]
-            top = sorted(enumerate(preds), key=lambda x: x[1], reverse=True)[:2]
-            for idx, score in top:
-                if idx < len(engage_labels) and score > 0.05:
-                    result["engagement"] = engage_labels[idx]
-                    result["engagement_score"] = round(float(score), 4)
-        except Exception as e:
-            log.warning("engagement prediction failed for %s: %s", path, e)
+        # Engagement: EffNetDiscogs → classifier
+        if run_extras and ENGAGE_MODEL is not None:
+            try:
+                if effnet_emb is None:
+                    effnet_emb = ENGAGE_MODEL["embedding"](audio_16k)
+                preds = ENGAGE_MODEL["classifier"](effnet_emb)[0]
+                engage_labels = ["not_engaging", "engaging"]
+                top = sorted(enumerate(preds), key=lambda x: x[1], reverse=True)[:2]
+                for idx, score in top:
+                    if idx < len(engage_labels) and score > 0.05:
+                        result["engagement"] = engage_labels[idx]
+                        result["engagement_score"] = round(float(score), 4)
+            except Exception as e:
+                log.warning("engagement prediction failed for %s: %s", path, e)
 
-    # Timbre: EffNetDiscogs → classifier (bright/dark)
-    if run_extras and TIMBRE_MODEL is not None:
-        try:
-            if effnet_emb is None:
-                effnet_emb = TIMBRE_MODEL["embedding"](audio_16k)
-            preds = TIMBRE_MODEL["classifier"](effnet_emb)[0]
-            timbre_labels = ["bright", "dark"]
-            top = sorted(enumerate(preds), key=lambda x: x[1], reverse=True)[:2]
-            for idx, score in top:
-                if idx < len(timbre_labels) and score > 0.05:
-                    result["timbre"] = timbre_labels[idx]
-                    result["timbre_score"] = round(float(score), 4)
-        except Exception as e:
-            log.warning("timbre prediction failed for %s: %s", path, e)
-
+        # Timbre: EffNetDiscogs → classifier (bright/dark)
+        if run_extras and TIMBRE_MODEL is not None:
+            try:
+                if effnet_emb is None:
+                    effnet_emb = TIMBRE_MODEL["embedding"](audio_16k)
+                preds = TIMBRE_MODEL["classifier"](effnet_emb)[0]
+                timbre_labels = ["bright", "dark"]
+                top = sorted(enumerate(preds), key=lambda x: x[1], reverse=True)[:2]
+                for idx, score in top:
+                    if idx < len(timbre_labels) and score > 0.05:
+                        result["timbre"] = timbre_labels[idx]
+                        result["timbre_score"] = round(float(score), 4)
+            except Exception as e:
+                log.warning("timbre prediction failed for %s: %s", path, e)
     if bpm:
         try:
             rhythm_extractor = es.RhythmExtractor2013(method="multifeature")
@@ -1012,8 +1042,9 @@ def check_instrumental(path, need_vocal_ratio=False):
             # request budget, so no check ever completed. A 60s clip keeps a
             # stable mean-over-frames verdict at ~2.8s.
             audio_16k = es.Resample(inputSampleRate=sr, outputSampleRate=16000)(audio)
-            embeddings = VOICE_MODEL["embedding"](audio_16k)
-            preds = VOICE_MODEL["classifier"](embeddings)
+            with _TF_LOCK:
+                embeddings = VOICE_MODEL["embedding"](audio_16k)
+                preds = VOICE_MODEL["classifier"](embeddings)
             voice_labels = ["instrumental", "voice"]
             # Mean over frames: frame 0 is usually intro/silence and flips the
             # verdict on its own (checked against labeled test tracks).
@@ -1478,4 +1509,8 @@ if __name__ == "__main__":
     log.info("listening on 0.0.0.0:%d", PORT)
     log.info("Models loading in background...")
     log.info("=" * 60)
-    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+    class _Server(ThreadingHTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+    _Server(("0.0.0.0", PORT), Handler).serve_forever()
