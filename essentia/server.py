@@ -44,7 +44,9 @@ os.environ.setdefault("MKL_NUM_THREADS", "1")
 os.environ.setdefault("TF_NUM_INTRAOP_THREADS", "1")
 os.environ.setdefault("TF_NUM_INTEROP_THREADS", "1")
 os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
+import shutil
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -375,28 +377,60 @@ def load_models():
     log.info("Model loading complete: %d/9 models loaded", loaded)
 
 
+_FFMPEG_BIN = shutil.which("ffmpeg")
+
+
+def _load_audio_ffmpeg(path, duration=120):
+    """Decode mono 44.1kHz float32 PCM in an isolated ffmpeg process with a hard timeout."""
+    if not _FFMPEG_BIN:
+        return None, "ffmpeg not installed"
+    cmd = [_FFMPEG_BIN, "-nostdin", "-v", "error"]
+    if duration:
+        cmd.extend(["-t", str(duration)])
+    cmd.extend(["-i", path, "-ac", "1", "-ar", "44100", "-f", "f32le", "-"])
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        return None, "ffmpeg decode timed out after 30s"
+    except Exception as e:
+        return None, str(e)
+    if proc.returncode != 0 or not proc.stdout:
+        err = (proc.stderr or b"").decode("utf-8", "replace").strip()
+        return None, err or f"ffmpeg exited with code {proc.returncode}"
+    import numpy as np
+    # Ensure writable, aligned float32 array for Essentia/librosa C++ bindings.
+    audio = np.frombuffer(proc.stdout, dtype=np.float32).copy()
+    return audio, None
+
+
 def load_audio(path, duration=120):
     if not os.path.exists(path):
         return None, "file not found"
-    if ESSENTIA_AVAILABLE:
-        try:
-            import essentia.standard as es
-            # MonoLoader: endTime removed — not supported in all Essentia versions.
-            # Load full file; duration parameter is only used for librosa fallback.
-            audio = es.MonoLoader(filename=path, sampleRate=44100)()
-            if duration and len(audio) > duration * 44100:
-                audio = audio[:int(duration * 44100)]
+    # Prefer ffmpeg subprocess: es.MonoLoader runs AudioLoader in-process while holding
+    # the Python GIL and can spin/freeze the entire HTTP server on malformed frames.
+    if _FFMPEG_BIN:
+        audio, err = _load_audio_ffmpeg(path, duration=duration)
+        if audio is not None:
             return audio, None
-        except Exception as e:
-            log.error("Essentia audio load failed for %s: %s", path, e)
-            return None, str(e)
-    elif LIBROSA_AVAILABLE:
+        log.warning("ffmpeg audio load failed for %s: %s", path, err)
+        return None, err
+    if LIBROSA_AVAILABLE:
         try:
             import librosa
             audio, _ = librosa.load(path, sr=44100, duration=duration, mono=True)
             return audio, None
         except Exception as e:
             log.error("librosa audio load failed for %s: %s", path, e)
+            return None, str(e)
+    if ESSENTIA_AVAILABLE:
+        try:
+            import essentia.standard as es
+            audio = es.MonoLoader(filename=path, sampleRate=44100)()
+            if duration and len(audio) > duration * 44100:
+                audio = audio[:int(duration * 44100)]
+            return audio, None
+        except Exception as e:
+            log.error("Essentia audio load failed for %s: %s", path, e)
             return None, str(e)
     return None, "no audio backend available"
 
