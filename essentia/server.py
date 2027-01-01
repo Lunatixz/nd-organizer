@@ -38,10 +38,10 @@ import logging
 import os
 # Cap TensorFlow / OpenMP / BLAS thread pools before importing essentia so
 # models don't oversubscribe a 2-core container or deadlock on startup.
-os.environ.setdefault("OMP_NUM_THREADS", "1")
-os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
-os.environ.setdefault("MKL_NUM_THREADS", "1")
-os.environ.setdefault("TF_NUM_INTRAOP_THREADS", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "2")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "2")
+os.environ.setdefault("MKL_NUM_THREADS", "2")
+os.environ.setdefault("TF_NUM_INTRAOP_THREADS", "2")
 os.environ.setdefault("TF_NUM_INTEROP_THREADS", "1")
 os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
 import shutil
@@ -158,7 +158,7 @@ def download_model(url, dest, max_retries=3, retry_delay=5, timeout=60, min_size
 
 
 def load_models():
-    global ESSENTIA_AVAILABLE, LIBROSA_AVAILABLE, GENRE_MODEL, MOOD_MODEL, VOICE_MODEL, GENRE_LABELS
+    global ESSENTIA_AVAILABLE, LIBROSA_AVAILABLE, MODELS_LOADED, GENRE_MODEL, MOOD_MODEL, VOICE_MODEL, GENRE_LABELS
     global DANCE_MODEL, GENDER_MODEL, DEAM_MODEL, APPROACH_MODEL, ENGAGE_MODEL, TIMBRE_MODEL
     try:
         import essentia
@@ -1209,6 +1209,158 @@ def _prune_jobs_locked():
         del JOBS[min(finished, key=lambda j: JOBS[j]["ts"])]
 
 
+_WORKER_LOCK = threading.Lock()
+_WORKER_CONN = None
+_WORKER_PROC = None
+_WORKER_STATUS = {
+    "essentia": False,
+    "librosa": False,
+    "models_loaded": False,
+    "genre_model": False,
+    "mood_model": False,
+    "voice_model": False,
+    "dance_model": False,
+    "gender_model": False,
+    "deam_model": False,
+    "approach_model": False,
+    "engage_model": False,
+    "timbre_model": False,
+    "genre_labels": len(GENRE_LABELS),
+    "chord_labels": len(CHORD_LABELS),
+    "cache_size": 0,
+}
+
+
+def _snapshot_worker_status():
+    return {
+        "essentia": ESSENTIA_AVAILABLE,
+        "librosa": LIBROSA_AVAILABLE,
+        "models_loaded": MODELS_LOADED,
+        "genre_model": GENRE_MODEL is not None,
+        "mood_model": MOOD_MODEL is not None,
+        "voice_model": VOICE_MODEL is not None,
+        "dance_model": DANCE_MODEL is not None,
+        "gender_model": GENDER_MODEL is not None,
+        "deam_model": DEAM_MODEL is not None,
+        "approach_model": APPROACH_MODEL is not None,
+        "engage_model": ENGAGE_MODEL is not None,
+        "timbre_model": TIMBRE_MODEL is not None,
+        "genre_labels": len(GENRE_LABELS),
+        "chord_labels": len(CHORD_LABELS),
+        "cache_size": len(ANALYSIS_CACHE),
+    }
+
+
+def _worker_main(conn):
+    """Isolated Essentia/TensorFlow worker process so C++ GIL holds never freeze HTTP /health."""
+    load_models()
+    try:
+        conn.send(("status", _snapshot_worker_status()))
+    except Exception:
+        return
+    while True:
+        try:
+            msg = conn.recv()
+        except EOFError:
+            break
+        if not msg:
+            break
+        op, args = msg
+        try:
+            if op == "analyze":
+                res, err = analyze_audio(*args)
+            elif op == "fingerprint":
+                res, err = compute_fingerprint(*args)
+            elif op == "instrumental":
+                res, err = check_instrumental(*args)
+            else:
+                res, err = None, f"unknown op: {op}"
+        except Exception as e:
+            res, err = None, f"worker exception: {e}"
+        try:
+            conn.send(("result", (res, err, _snapshot_worker_status())))
+        except Exception:
+            break
+
+
+def _ensure_worker_locked():
+    global _WORKER_CONN, _WORKER_PROC
+    if _WORKER_PROC is not None and _WORKER_PROC.is_alive() and _WORKER_CONN is not None:
+        return
+    if _WORKER_PROC is not None:
+        try:
+            _WORKER_PROC.kill()
+            _WORKER_PROC.join(timeout=2)
+        except Exception:
+            pass
+    if _WORKER_CONN is not None:
+        try:
+            _WORKER_CONN.close()
+        except Exception:
+            pass
+    import multiprocessing
+    ctx = multiprocessing.get_context("fork")
+    parent_conn, child_conn = ctx.Pipe()
+    proc = ctx.Process(target=_worker_main, args=(child_conn,), daemon=True)
+    proc.start()
+    child_conn.close()
+    _WORKER_CONN = parent_conn
+    _WORKER_PROC = proc
+
+
+def _worker_status_watcher():
+    """Keep _WORKER_STATUS synced when the worker finishes loading models."""
+    while True:
+        time.sleep(1.0)
+        with _WORKER_LOCK:
+            conn = _WORKER_CONN
+            if conn is None:
+                continue
+            try:
+                while conn.poll(0):
+                    kind, payload = conn.recv()
+                    if kind == "status" and isinstance(payload, dict):
+                        _WORKER_STATUS.update(payload)
+            except Exception:
+                pass
+
+
+def _call_worker(op, *args, timeout=180):
+    global _WORKER_CONN, _WORKER_PROC
+    with _WORKER_LOCK:
+        _ensure_worker_locked()
+        try:
+            _WORKER_CONN.send((op, args))
+            deadline = time.time() + timeout
+            while True:
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    raise TimeoutError(f"worker {op} timed out after {timeout}s")
+                if not _WORKER_CONN.poll(remaining):
+                    raise TimeoutError(f"worker {op} timed out after {timeout}s")
+                kind, payload = _WORKER_CONN.recv()
+                if kind == "status" and isinstance(payload, dict):
+                    _WORKER_STATUS.update(payload)
+                    continue
+                if kind == "result":
+                    res, err, status = payload
+                    if isinstance(status, dict):
+                        _WORKER_STATUS.update(status)
+                    return res, err
+        except Exception as e:
+            log.error("essentia worker error during %s: %s (restarting worker)", op, e)
+            try:
+                if _WORKER_PROC is not None:
+                    _WORKER_PROC.kill()
+                    _WORKER_PROC.join(timeout=2)
+            except Exception:
+                pass
+            _WORKER_PROC = None
+            _WORKER_CONN = None
+            _WORKER_STATUS["models_loaded"] = False
+            return None, str(e)
+
+
 def _job_worker():
     """Pull queued jobs one at a time and run the instrumental/acoustic check
     on each path. Per-path failures are recorded inline ({"path", "error"})
@@ -1232,7 +1384,7 @@ def _job_worker():
             # One bad path must not kill the worker thread — a dead worker
             # would strand every queued job until the callers give up.
             try:
-                result, err = check_instrumental(path, need_vocal_ratio=True)
+                result, err = _call_worker("instrumental", path, True)
             except Exception as e:  # noqa: BLE001 — worker must survive anything
                 result, err = None, f"exception: {e}"
             rec = {"path": path}
@@ -1290,21 +1442,22 @@ class Handler(BaseHTTPRequestHandler):
                 ver = open(os.path.join(os.path.dirname(__file__), "VERSION")).read().strip()
             except Exception:
                 pass
+            st = dict(_WORKER_STATUS)
             self._send(200, {
                 "ok": True, "service": SERVICE, "port": PORT,
                 "version": ver,
-                "essentia": ESSENTIA_AVAILABLE,
-                "librosa": LIBROSA_AVAILABLE,
-                "models_loaded": MODELS_LOADED,
-                "genre_model": GENRE_MODEL is not None,
-                "mood_model": MOOD_MODEL is not None,
-                "voice_model": VOICE_MODEL is not None,
-                "dance_model": DANCE_MODEL is not None,
-                "gender_model": GENDER_MODEL is not None,
-                "deam_model": DEAM_MODEL is not None,
-                "approach_model": APPROACH_MODEL is not None,
-                "engage_model": ENGAGE_MODEL is not None,
-                "timbre_model": TIMBRE_MODEL is not None,
+                "essentia": st["essentia"],
+                "librosa": st["librosa"],
+                "models_loaded": st["models_loaded"],
+                "genre_model": st["genre_model"],
+                "mood_model": st["mood_model"],
+                "voice_model": st["voice_model"],
+                "dance_model": st["dance_model"],
+                "gender_model": st["gender_model"],
+                "deam_model": st["deam_model"],
+                "approach_model": st["approach_model"],
+                "engage_model": st["engage_model"],
+                "timbre_model": st["timbre_model"],
                 "uptime": int(time.time() - STARTED),
                 "analyses": ANALYSES,
                 "fingerprints": FINGERPRINTS,
@@ -1313,18 +1466,19 @@ class Handler(BaseHTTPRequestHandler):
             })
             return
         if path == "/status":
+            st = dict(_WORKER_STATUS)
             self._send(200, {
                 "service": SERVICE,
-                "ok": ESSENTIA_AVAILABLE or LIBROSA_AVAILABLE,
+                "ok": st["essentia"] or st["librosa"],
                 "uptime": int(time.time() - STARTED),
                 "stats": {
-                    "essentia_loaded": ESSENTIA_AVAILABLE,
-                    "librosa_loaded": LIBROSA_AVAILABLE,
-                    "genre_model": GENRE_MODEL is not None,
-                    "mood_model": MOOD_MODEL is not None,
-                    "genre_labels": len(GENRE_LABELS),
-                    "chord_labels": len(CHORD_LABELS),
-                    "cache_size": len(ANALYSIS_CACHE),
+                    "essentia_loaded": st["essentia"],
+                    "librosa_loaded": st["librosa"],
+                    "genre_model": st["genre_model"],
+                    "mood_model": st["mood_model"],
+                    "genre_labels": st["genre_labels"],
+                    "chord_labels": st["chord_labels"],
+                    "cache_size": st["cache_size"],
                 },
             })
             return
@@ -1372,7 +1526,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(400, {"error": "path required"})
             if not _validate_path(audio_path):
                 return self._send(200, {"ok": False, "error": "file not found"})
-            result, err = analyze_audio(
+            result, err = _call_worker(
+                "analyze",
                 audio_path,
                 req.get("genres", True),
                 req.get("moods", True),
@@ -1403,7 +1558,7 @@ class Handler(BaseHTTPRequestHandler):
             audio_path = req.get("path", "")
             if not audio_path:
                 return self._send(400, {"error": "path required"})
-            result, err = compute_fingerprint(audio_path)
+            result, err = _call_worker("fingerprint", audio_path)
             if err:
                 ERRORS += 1
                 log.warning("fingerprint %s failed: %s", audio_path, err)
@@ -1425,12 +1580,12 @@ class Handler(BaseHTTPRequestHandler):
             path_b = req.get("path_b", "")
             if not path_a or not path_b:
                 return self._send(400, {"error": "path_a and path_b required"})
-            fp_a, err = compute_fingerprint(path_a)
+            fp_a, err = _call_worker("fingerprint", path_a)
             if err:
                 ERRORS += 1
                 log.warning("compare path_a %s failed: %s", path_a, err)
                 return self._send(200, {"ok": False, "error": f"path_a: {err}"})
-            fp_b, err = compute_fingerprint(path_b)
+            fp_b, err = _call_worker("fingerprint", path_b)
             if err:
                 ERRORS += 1
                 log.warning("compare path_b %s failed: %s", path_b, err)
@@ -1463,7 +1618,7 @@ class Handler(BaseHTTPRequestHandler):
             audio_path = req.get("path", "")
             if not audio_path:
                 return self._send(400, {"error": "path required"})
-            result, err = check_instrumental(audio_path, need_vocal_ratio=bool(req.get("vocalRatio")))
+            result, err = _call_worker("instrumental", audio_path, bool(req.get("vocalRatio")))
             if err:
                 ERRORS += 1
                 log.warning("instrumental-check %s failed: %s", audio_path, err)
@@ -1510,7 +1665,7 @@ def start_heartbeat():
             log.info(
                 "heartbeat: uptime=%ds analyses=%d fingerprints=%d compares=%d errors=%d cache=%d",
                 int(time.time() - STARTED), ANALYSES, FINGERPRINTS, COMPARES,
-                ERRORS, len(ANALYSIS_CACHE),
+                ERRORS, _WORKER_STATUS.get("cache_size", 0),
             )
 
     def _post_loop():
@@ -1533,8 +1688,10 @@ def start_heartbeat():
 
 if __name__ == "__main__":
     import threading
-    # Start model downloads in background so /health responds immediately
-    threading.Thread(target=load_models, daemon=True).start()
+    # Spawn isolated Essentia/TF worker process so C++ GIL holds never block HTTP /health.
+    with _WORKER_LOCK:
+        _ensure_worker_locked()
+    threading.Thread(target=_worker_status_watcher, daemon=True).start()
     # Background worker for POST /instrumental-check/batch jobs.
     threading.Thread(target=_job_worker, daemon=True).start()
     start_heartbeat()
