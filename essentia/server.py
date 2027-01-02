@@ -1232,6 +1232,10 @@ _WORKER_STATUS = {
 
 
 def _snapshot_worker_status():
+    try:
+        fd_count = len(os.listdir("/proc/self/fd"))
+    except Exception:
+        fd_count = 0
     return {
         "essentia": ESSENTIA_AVAILABLE,
         "librosa": LIBROSA_AVAILABLE,
@@ -1248,11 +1252,19 @@ def _snapshot_worker_status():
         "genre_labels": len(GENRE_LABELS),
         "chord_labels": len(CHORD_LABELS),
         "cache_size": len(ANALYSIS_CACHE),
+        "fd_count": fd_count,
     }
 
 
 def _worker_main(conn):
     """Isolated Essentia/TensorFlow worker process so C++ GIL holds never freeze HTTP /health."""
+    try:
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if soft < hard:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
+    except Exception:
+        pass
     load_models()
     try:
         conn.send(("status", _snapshot_worker_status()))
@@ -1299,7 +1311,9 @@ def _ensure_worker_locked():
         except Exception:
             pass
     import multiprocessing
-    ctx = multiprocessing.get_context("fork")
+    # Use "spawn" (never "fork") so the worker starts with clean FDs and never
+    # inherits open HTTP client sockets from ThreadingHTTPServer threads.
+    ctx = multiprocessing.get_context("spawn")
     parent_conn, child_conn = ctx.Pipe()
     proc = ctx.Process(target=_worker_main, args=(child_conn,), daemon=True)
     proc.start()
@@ -1346,9 +1360,29 @@ def _call_worker(op, *args, timeout=180):
                     res, err, status = payload
                     if isinstance(status, dict):
                         _WORKER_STATUS.update(status)
+                        # Recycle worker before hitting ulimit -n if a C++ library leaks FDs.
+                        if status.get("fd_count", 0) > 400:
+                            log.warning("essentia worker fd_count=%d > 400; recycling worker", status["fd_count"])
+                            try:
+                                _WORKER_CONN.close()
+                            except Exception:
+                                pass
+                            try:
+                                _WORKER_PROC.kill()
+                                _WORKER_PROC.join(timeout=2)
+                            except Exception:
+                                pass
+                            _WORKER_PROC = None
+                            _WORKER_CONN = None
+                            _WORKER_STATUS["models_loaded"] = False
                     return res, err
         except Exception as e:
             log.error("essentia worker error during %s: %s (restarting worker)", op, e)
+            try:
+                if _WORKER_CONN is not None:
+                    _WORKER_CONN.close()
+            except Exception:
+                pass
             try:
                 if _WORKER_PROC is not None:
                     _WORKER_PROC.kill()
