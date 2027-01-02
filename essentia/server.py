@@ -163,6 +163,10 @@ def load_models():
     try:
         import essentia
         import essentia.standard as es
+        try:
+            essentia.log.warningActive = False
+        except Exception:
+            pass
         log.info("Essentia loaded successfully (v%s)", essentia.__version__)
         ESSENTIA_AVAILABLE = True
     except ImportError:
@@ -1326,7 +1330,9 @@ def _worker_status_watcher():
     """Keep _WORKER_STATUS synced when the worker finishes loading models."""
     while True:
         time.sleep(1.0)
-        with _WORKER_LOCK:
+        if not _WORKER_LOCK.acquire(blocking=False):
+            continue
+        try:
             conn = _WORKER_CONN
             if conn is None:
                 continue
@@ -1337,11 +1343,15 @@ def _worker_status_watcher():
                         _WORKER_STATUS.update(payload)
             except Exception:
                 pass
+        finally:
+            _WORKER_LOCK.release()
 
 
-def _call_worker(op, *args, timeout=180):
+def _call_worker(op, *args, timeout=180, acquire_timeout=5):
     global _WORKER_CONN, _WORKER_PROC
-    with _WORKER_LOCK:
+    if not _WORKER_LOCK.acquire(timeout=acquire_timeout):
+        return None, "busy"
+    try:
         _ensure_worker_locked()
         try:
             _WORKER_CONN.send((op, args))
@@ -1393,6 +1403,8 @@ def _call_worker(op, *args, timeout=180):
             _WORKER_CONN = None
             _WORKER_STATUS["models_loaded"] = False
             return None, str(e)
+    finally:
+        _WORKER_LOCK.release()
 
 
 def _job_worker():
@@ -1418,7 +1430,7 @@ def _job_worker():
             # One bad path must not kill the worker thread — a dead worker
             # would strand every queued job until the callers give up.
             try:
-                result, err = _call_worker("instrumental", path, True)
+                result, err = _call_worker("instrumental", path, True, acquire_timeout=180)
             except Exception as e:  # noqa: BLE001 — worker must survive anything
                 result, err = None, f"exception: {e}"
             rec = {"path": path}
@@ -1439,6 +1451,7 @@ def _job_worker():
 
 
 class Handler(BaseHTTPRequestHandler):
+    timeout = 15
     def log_message(self, fmt, *args):
         msg = fmt % args
         t0 = getattr(self, "_t0", None)
@@ -1737,5 +1750,6 @@ if __name__ == "__main__":
     class _Server(ThreadingHTTPServer):
         daemon_threads = True
         allow_reuse_address = True
+        request_queue_size = 32
 
     _Server(("0.0.0.0", PORT), Handler).serve_forever()
