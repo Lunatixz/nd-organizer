@@ -391,26 +391,29 @@ pub fn fill_missing_from_mb(
     // count as missing — MusicBrainz is the authority once it matched. Real
     // values are never clobbered (precise checks; `contains("unknown")` would
     // eat "Unknown Pleasures").
+    let title_clean = crate::template::normalize_rendered_name(title);
+    let artist_clean = crate::template::normalize_rendered_name(artist);
+    let album_clean = crate::template::normalize_rendered_name(album);
     if tag.title().map(|c| is_placeholder_title(&c)).unwrap_or(true)
-        && !title.is_empty()
-        && !is_placeholder_title(title)
+        && !title_clean.is_empty()
+        && !is_placeholder_title(&title_clean)
     {
-        tag.set_title(title.to_string());
+        tag.set_title(title_clean);
         changed = true;
     }
     if tag.artist().map(|c| is_unknown_artist(&c)).unwrap_or(true)
-        && !artist.is_empty()
-        && !is_unknown_artist(artist)
+        && !artist_clean.is_empty()
+        && !is_unknown_artist(&artist_clean)
     {
-        tag.set_artist(artist.to_string());
+        tag.set_artist(artist_clean);
         changed = true;
     }
     let cur_album = tag
         .get_string(&ItemKey::AlbumTitle)
         .unwrap_or("")
         .to_string();
-    if is_placeholder_album(&cur_album) && !album.is_empty() && !is_placeholder_album(album) {
-        let _ = tag.insert_text(ItemKey::AlbumTitle, album.to_string());
+    if is_placeholder_album(&cur_album) && !album_clean.is_empty() && !is_placeholder_album(&album_clean) {
+        let _ = tag.insert_text(ItemKey::AlbumTitle, album_clean);
         changed = true;
     }
     let rec = tag.get_string(&ItemKey::MusicBrainzRecordingId).unwrap_or("");
@@ -703,7 +706,11 @@ pub fn fill_placeholder_artist(path: &Path, artist: &str) -> Result<bool, String
     if !is_unknown_artist(&cur) {
         return Ok(false);
     }
-    tag.set_artist(artist.trim().to_string());
+    let new_artist = crate::template::normalize_rendered_name(artist);
+    if new_artist.is_empty() || is_unknown_artist(&new_artist) {
+        return Ok(false);
+    }
+    tag.set_artist(new_artist);
     let _ = tagged.insert_tag(tag);
     save_tagged_atomic(&tagged, path)?;
     Ok(true)
@@ -712,8 +719,8 @@ pub fn fill_placeholder_artist(path: &Path, artist: &str) -> Result<bool, String
 /// Replace a placeholder/VA album artist with the resolved one. A real album
 /// artist is never clobbered.
 pub fn fill_placeholder_album_artist(path: &Path, album_artist: &str) -> Result<bool, String> {
-    let new = album_artist.trim();
-    if new.is_empty() || is_unknown_artist(new) {
+    let new = crate::template::normalize_rendered_name(album_artist);
+    if new.is_empty() || is_unknown_artist(&new) {
         return Ok(false);
     }
     let mut tagged = lofty::read_from_path(path).map_err(|e| e.to_string())?;
@@ -725,7 +732,7 @@ pub fn fill_placeholder_album_artist(path: &Path, album_artist: &str) -> Result<
     if !crate::organizer::is_placeholder_album_artist(&cur) {
         return Ok(false);
     }
-    let _ = tag.insert_text(ItemKey::AlbumArtist, new.to_string());
+    let _ = tag.insert_text(ItemKey::AlbumArtist, new);
     let _ = tagged.insert_tag(tag);
     save_tagged_atomic(&tagged, path)?;
     Ok(true)
@@ -736,8 +743,8 @@ pub fn fill_placeholder_album_artist(path: &Path, album_artist: &str) -> Result<
 /// ONLY album-tag writer in the plugin — the gap that let `[Unknown Album]`
 /// survive every pipeline pass.
 pub fn fill_placeholder_album(path: &Path, album: &str) -> Result<bool, String> {
-    let new = album.trim();
-    if new.is_empty() || is_placeholder_album(new) {
+    let new = crate::template::normalize_rendered_name(album);
+    if new.is_empty() || is_placeholder_album(&new) {
         return Ok(false);
     }
     let mut tagged = lofty::read_from_path(path).map_err(|e| e.to_string())?;
@@ -749,7 +756,7 @@ pub fn fill_placeholder_album(path: &Path, album: &str) -> Result<bool, String> 
     if !is_placeholder_album(&cur) {
         return Ok(false);
     }
-    let _ = tag.insert_text(ItemKey::AlbumTitle, new.to_string());
+    let _ = tag.insert_text(ItemKey::AlbumTitle, new);
     let _ = tagged.insert_tag(tag);
     save_tagged_atomic(&tagged, path)?;
     Ok(true)
@@ -757,13 +764,17 @@ pub fn fill_placeholder_album(path: &Path, album: &str) -> Result<bool, String> 
 
 /// Write title tag to a file, stripping instrumental patterns if configured.
 pub fn write_title(path: &Path, new_title: &str) -> Result<bool, String> {
+    let clean = crate::template::normalize_rendered_name(new_title);
+    if clean.is_empty() {
+        return Ok(false);
+    }
     let mut tagged = lofty::read_from_path(path).map_err(|e| e.to_string())?;
     let mut tag = tagged.primary_tag().ok_or("no tag block")?.to_owned();
     let current = tag.title().map(|s| s.to_string()).unwrap_or_default();
-    if current == new_title {
+    if current == clean {
         return Ok(false);
     }
-    tag.set_title(new_title.to_string());
+    tag.set_title(clean);
     let _ = tagged.insert_tag(tag);
     save_tagged_atomic(&tagged, path)?;
     Ok(true)

@@ -179,10 +179,82 @@ pub fn render_folder_path(schema: &str, fields: &TemplateFields, opts: &Sanitize
     components.join("/")
 }
 
+/// Clean a rendered name component: drop empty " ()", collapse repeated spaces,
+/// strip orphaned leading/trailing " - " / "- " / " -" separators, and collapse
+/// an exact consecutive duplicate phrase ("Foo Bar Foo Bar" -> "Foo Bar").
+pub fn normalize_rendered_name(s: &str) -> String {
+    let mut out = s.replace(" ()", "");
+    // Collapse consecutive ASCII whitespace to a single space.
+    let mut collapsed = String::with_capacity(out.len());
+    let mut prev_space = false;
+    for ch in out.chars() {
+        if ch.is_whitespace() {
+            if !prev_space {
+                collapsed.push(' ');
+                prev_space = true;
+            }
+        } else {
+            collapsed.push(ch);
+            prev_space = false;
+        }
+    }
+    out = collapsed.trim().to_string();
+    // Strip orphaned leading/trailing dash separators left by missing tokens.
+    loop {
+        let before = out.clone();
+        if let Some(rest) = out.strip_prefix("- ") {
+            out = rest.trim_start().to_string();
+        } else if let Some(rest) = out.strip_prefix("– ") {
+            out = rest.trim_start().to_string();
+        }
+        if let Some(rest) = out.strip_suffix(" -") {
+            out = rest.trim_end().to_string();
+        } else if let Some(rest) = out.strip_suffix(" –") {
+            out = rest.trim_end().to_string();
+        }
+        if out == before {
+            break;
+        }
+    }
+    // Collapse exact duplicated "X X" (case-insensitive, min 4 chars per half).
+    out = dedupe_doubled_phrase(&out);
+    out.trim_end_matches(['.', ' ']).to_string()
+}
+
+/// If `s` consists of the same phrase repeated twice separated by whitespace
+/// (e.g. "Star Trek OST Star Trek OST"), return a single copy.
+pub fn dedupe_doubled_phrase(s: &str) -> String {
+    let t = s.trim();
+    let chars: Vec<char> = t.chars().collect();
+    // Fast exact-half check: length must be odd (half + ' ' + half).
+    if chars.len() >= 9 && chars.len() % 2 == 1 {
+        let mid = chars.len() / 2;
+        if chars[mid] == ' ' {
+            let left: String = chars[..mid].iter().collect();
+            let right: String = chars[mid + 1..].iter().collect();
+            if left.len() >= 4 && left.eq_ignore_ascii_case(&right) {
+                return left;
+            }
+        }
+    }
+    t.to_string()
+}
+
 /// Render a file name (without extension) and sanitize it.
 pub fn render_file_name(schema: &str, fields: &TemplateFields, opts: &SanitizeOptions) -> String {
-    // " ({year})" with an unknown year leaves an empty " ()"; drop it.
-    let name = sanitize_with(&render(schema, fields), opts).replace(" ()", "");
+    let mut eff = fields.clone();
+    // Avoid "{albumArtist} {album}" repeating the exact same phrase (common on
+    // soundtracks/compilations where albumArtist is set to the album title).
+    if schema.contains("{albumArtist}")
+        && schema.contains("{album}")
+        && !eff.album_artist.trim().is_empty()
+        && eff.album_artist.trim().eq_ignore_ascii_case(eff.album.trim())
+    {
+        eff.album_artist.clear();
+    }
+    let rendered = normalize_rendered_name(&render(schema, &eff));
+    let name = sanitize_with(&rendered, opts);
+    let name = normalize_rendered_name(&name);
     if name.is_empty() {
         "_untitled".into()
     } else {
@@ -370,5 +442,26 @@ mod tests {
         let long = "x".repeat(500);
         let out = sanitize(&long);
         assert!(out.chars().count() <= 180);
+    }
+
+    #[test]
+    fn render_file_name_cleans_leading_dash_and_duplicates() {
+        let mut f = fields();
+        f.album_artist = "Star Trek Enterprise Collection (Original Television Soundtrack)".into();
+        f.album = "Star Trek Enterprise Collection (Original Television Soundtrack)".into();
+        f.track = None;
+        f.title = "".into();
+        assert_eq!(
+            render_file_name("{albumArtist} {album} {track:02} - {title}", &f, &opts()),
+            "Star Trek Enterprise Collection (Original Television Soundtrack)"
+        );
+        // Orphaned leading "- " when track/artist are missing.
+        f.album_artist = "".into();
+        f.album = "Star Trek Enterprise Collection (Original Television Soundtrack)".into();
+        f.title = "Star Trek Enterprise Collection (Original Television Soundtrack)".into();
+        assert_eq!(
+            render_file_name("{track:02} - {album} {title}", &f, &opts()),
+            "Star Trek Enterprise Collection (Original Television Soundtrack)"
+        );
     }
 }

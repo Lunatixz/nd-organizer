@@ -1009,8 +1009,14 @@ pub fn target_album_dir(
         _ => String::new(),
     };
     let rendered = format!("{rendered}{suffix}");
-    // Year unknown -> the " ({year})" schema leaves an empty " ()"; drop it.
-    let rendered = rendered.replace(" ()", "");
+    // Normalize each path component: drop empty " ()", orphaned leading/trailing
+    // "- " separators, repeated spaces, and exact doubled phrases ("X X").
+    let rendered = rendered
+        .split('/')
+        .map(crate::template::normalize_rendered_name)
+        .filter(|c| !c.is_empty())
+        .collect::<Vec<_>>()
+        .join("/");
     if rendered.is_empty() {
         folder_name(&fields.album_artist).to_string()
     } else {
